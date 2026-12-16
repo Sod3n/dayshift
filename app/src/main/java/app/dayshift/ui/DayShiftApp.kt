@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -45,6 +46,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -63,6 +65,7 @@ import app.dayshift.data.CounterEntry
 import app.dayshift.data.CounterItem
 import app.dayshift.data.DayShiftJson
 import app.dayshift.data.DaySnapshot
+import app.dayshift.data.Subtask
 import app.dayshift.data.TaskItem
 import org.json.JSONObject
 import java.time.ZoneId
@@ -73,8 +76,6 @@ sealed interface QuickAction {
     data class LogCounter(val counterId: String?) : QuickAction
 }
 
-private enum class TaskDialogMode { NONE, GENERAL, SLEEP }
-
 @Composable
 fun DayShiftRoot(
     vm: MainViewModel,
@@ -82,7 +83,7 @@ fun DayShiftRoot(
     onQuickActionConsumed: () -> Unit = {},
 ) {
     var showSettings by remember { mutableStateOf(!vm.isConfigured) }
-    var addTaskMode by remember { mutableStateOf(TaskDialogMode.NONE) }
+    var addingTask by remember { mutableStateOf(false) }
     var editingTask by remember { mutableStateOf<TaskItem?>(null) }
     var showCreateCounter by remember { mutableStateOf(false) }
     var editingCounter by remember { mutableStateOf<CounterItem?>(null) }
@@ -93,7 +94,7 @@ fun DayShiftRoot(
             showSettings = false
             when (initialQuickAction) {
                 QuickAction.AddTask -> {
-                    addTaskMode = TaskDialogMode.GENERAL
+                    addingTask = true
                     onQuickActionConsumed()
                 }
                 is QuickAction.LogCounter -> {
@@ -120,8 +121,7 @@ fun DayShiftRoot(
             TodayScreen(
                 vm = vm,
                 onOpenSettings = { showSettings = true },
-                onAddTask = { addTaskMode = TaskDialogMode.GENERAL },
-                onAddSleepTask = { addTaskMode = TaskDialogMode.SLEEP },
+                onAddTask = { addingTask = true },
                 onEditTask = { editingTask = it },
                 onCreateCounter = { showCreateCounter = true },
                 onEditCounter = { editingCounter = it },
@@ -129,16 +129,14 @@ fun DayShiftRoot(
             )
         }
 
-        if (addTaskMode != TaskDialogMode.NONE) {
-            val isSleep = addTaskMode == TaskDialogMode.SLEEP
+        if (addingTask) {
             TaskEditorDialog(
                 existing = null,
-                defaultSection = if (isSleep) "before_sleep" else "general",
-                defaultRepeatRule = if (isSleep) "daily" else "none",
-                onDismiss = { addTaskMode = TaskDialogMode.NONE },
-                onSave = { title, section, repeatRule, repeatDays, listName, priority, notes ->
-                    vm.createTask(title, section, repeatRule, repeatDays, listName, priority, notes)
-                    addTaskMode = TaskDialogMode.NONE
+                defaultRepeatRule = "none",
+                onDismiss = { addingTask = false },
+                onSave = { title, repeatRule, repeatDays, listName, priority, notes, subtasks ->
+                    vm.createTask(title, repeatRule, repeatDays, listName, priority, notes, subtasks)
+                    addingTask = false
                 },
                 onDelete = null,
             )
@@ -147,11 +145,10 @@ fun DayShiftRoot(
         editingTask?.let { task ->
             TaskEditorDialog(
                 existing = task,
-                defaultSection = task.section,
                 defaultRepeatRule = task.repeatRule,
                 onDismiss = { editingTask = null },
-                onSave = { title, section, repeatRule, repeatDays, listName, priority, notes ->
-                    vm.updateTask(task.id, title, section, repeatRule, repeatDays, listName, priority, notes)
+                onSave = { title, repeatRule, repeatDays, listName, priority, notes, subtasks ->
+                    vm.updateTask(task.id, title, repeatRule, repeatDays, listName, priority, notes, subtasks)
                     editingTask = null
                 },
                 onDelete = {
@@ -206,7 +203,6 @@ private fun TodayScreen(
     vm: MainViewModel,
     onOpenSettings: () -> Unit,
     onAddTask: () -> Unit,
-    onAddSleepTask: () -> Unit,
     onEditTask: (TaskItem) -> Unit,
     onCreateCounter: () -> Unit,
     onEditCounter: (CounterItem) -> Unit,
@@ -372,34 +368,21 @@ private fun TodayScreen(
                     }
                 }
 
-                // Before Sleep Section
                 item {
                     SectionCard(
-                        title = "🌙  Before sleep",
-                        subtitle = "Stays active until ${snap.settings.dayStartHour}:00 AM",
-                        tasks = snap.beforeSleepTasks,
-                        containerColor = DSColors.SleepBg,
-                        borderColor = DSColors.Sleep.copy(alpha = 0.35f),
-                        accentColor = DSColors.Sleep,
-                        emptyText = "Add bedtime routine items (skincare, meds, pack bag...)",
-                        onAdd = onAddSleepTask,
-                        onToggle = { vm.toggleTask(it) },
-                        onEdit = onEditTask,
-                    )
-                }
-
-                // General & Daily Tasks Section
-                item {
-                    SectionCard(
-                        title = "Tasks & Daily",
-                        subtitle = if (snap.upcomingCount > 0) "${snap.upcomingCount} scheduled for later" else null,
-                        tasks = snap.generalTasks,
+                        title = "Tasks",
+                        subtitle = buildString {
+                            append("Day ends at ${snap.settings.dayStartHour}:00 AM")
+                            if (snap.upcomingCount > 0) append(" · ${snap.upcomingCount} scheduled for later")
+                        },
+                        tasks = snap.tasks,
                         containerColor = DSColors.Card,
                         borderColor = DSColors.Border,
                         accentColor = DSColors.Accent,
                         emptyText = "No tasks yet — tap + to add one",
                         onAdd = onAddTask,
                         onToggle = { vm.toggleTask(it) },
+                        onToggleSubtask = { task, sub -> vm.toggleSubtask(task, sub) },
                         onEdit = onEditTask,
                     )
                 }
@@ -762,6 +745,7 @@ private fun SectionCard(
     emptyText: String,
     onAdd: () -> Unit,
     onToggle: (TaskItem) -> Unit,
+    onToggleSubtask: (TaskItem, Subtask) -> Unit,
     onEdit: (TaskItem) -> Unit,
 ) {
     val doneCount = tasks.count { it.completed }
@@ -818,6 +802,7 @@ private fun SectionCard(
                         task = task,
                         accentColor = accentColor,
                         onToggle = { onToggle(task) },
+                        onToggleSubtask = { onToggleSubtask(task, it) },
                         onEdit = { onEdit(task) },
                     )
                 }
@@ -831,6 +816,7 @@ private fun TaskRow(
     task: TaskItem,
     accentColor: Color,
     onToggle: () -> Unit,
+    onToggleSubtask: (Subtask) -> Unit,
     onEdit: () -> Unit,
 ) {
     val ringColor = when {
@@ -840,66 +826,178 @@ private fun TaskRow(
         task.priority == 1 -> DSColors.Accent
         else -> DSColors.Muted
     }
+    // Subtasks are open while the task is open; a done task folds them (tap the n/m chip to show).
+    var showSubtasks by remember(task.id, task.completed) { mutableStateOf(!task.completed) }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onEdit)
+                .padding(vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(26.dp)
+                    .clip(CircleShape)
+                    .background(if (task.completed) accentColor else Color.Transparent)
+                    .border(2.dp, ringColor, CircleShape)
+                    .clickable(onClick = onToggle),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (task.completed) {
+                    Text("✓", color = DSColors.Bg, fontSize = 14.sp, fontWeight = FontWeight.ExtraBold)
+                }
+            }
+
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = task.title,
+                    color = if (task.completed) DSColors.Muted else DSColors.Text,
+                    fontSize = 15.sp,
+                    textDecoration = if (task.completed) TextDecoration.LineThrough else TextDecoration.None,
+                )
+                if (task.listName.isNotBlank() || task.notes.isNotBlank()) {
+                    val meta = buildString {
+                        if (task.listName.isNotBlank()) append(task.listName)
+                        if (task.listName.isNotBlank() && task.notes.isNotBlank()) append(" · ")
+                        if (task.notes.isNotBlank()) append(task.notes)
+                    }
+                    Text(
+                        text = meta,
+                        color = DSColors.Muted,
+                        fontSize = 12.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            if (task.subtasks.isNotEmpty()) {
+                Spacer(Modifier.width(8.dp))
+                Surface(
+                    color = DSColors.CardElevated,
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier.clickable { showSubtasks = !showSubtasks },
+                ) {
+                    Text(
+                        "${task.subtasksDone}/${task.subtasks.size} ${if (showSubtasks) "▴" else "▾"}",
+                        color = if (task.subtasksDone == task.subtasks.size) accentColor else DSColors.Muted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                    )
+                }
+            }
+
+            if (task.isRecurring) {
+                Spacer(Modifier.width(6.dp))
+                val tag = if (task.streak >= 2) "🔥 ${task.streak}" else "↻"
+                Surface(
+                    color = DSColors.CardElevated,
+                    shape = RoundedCornerShape(6.dp),
+                ) {
+                    Text(
+                        tag,
+                        color = if (task.streak >= 2) DSColors.Amber else accentColor,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                    )
+                }
+            }
+        }
+
+        if (showSubtasks && task.subtasks.isNotEmpty()) {
+            Column(modifier = Modifier.padding(start = 34.dp, bottom = 8.dp)) {
+                task.subtasks.forEach { sub ->
+                    SubtaskRow(subtask = sub, accentColor = accentColor, onToggle = { onToggleSubtask(sub) })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SubtaskRow(subtask: Subtask, accentColor: Color, onToggle: () -> Unit) {
+    val box = RoundedCornerShape(5.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onEdit)
-            .padding(vertical = 10.dp),
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onToggle)
+            .padding(horizontal = 4.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
             modifier = Modifier
-                .size(26.dp)
-                .clip(CircleShape)
-                .background(if (task.completed) accentColor else Color.Transparent)
-                .border(2.dp, ringColor, CircleShape)
-                .clickable(onClick = onToggle),
+                .size(18.dp)
+                .clip(box)
+                .background(if (subtask.done) accentColor else Color.Transparent)
+                .border(1.5.dp, if (subtask.done) accentColor else DSColors.Muted, box),
             contentAlignment = Alignment.Center,
         ) {
-            if (task.completed) {
-                Text("✓", color = DSColors.Bg, fontSize = 14.sp, fontWeight = FontWeight.ExtraBold)
+            if (subtask.done) {
+                Text("✓", color = DSColors.Bg, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
             }
         }
+        Spacer(Modifier.width(10.dp))
+        Text(
+            text = subtask.title,
+            color = if (subtask.done) DSColors.Muted else DSColors.Text,
+            fontSize = 13.sp,
+            textDecoration = if (subtask.done) TextDecoration.LineThrough else TextDecoration.None,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
 
-        Spacer(Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = task.title,
-                color = if (task.completed) DSColors.Muted else DSColors.Text,
-                fontSize = 15.sp,
-                textDecoration = if (task.completed) TextDecoration.LineThrough else TextDecoration.None,
-            )
-            if (task.listName.isNotBlank() || task.notes.isNotBlank()) {
-                val meta = buildString {
-                    if (task.listName.isNotBlank()) append(task.listName)
-                    if (task.listName.isNotBlank() && task.notes.isNotBlank()) append(" · ")
-                    if (task.notes.isNotBlank()) append(task.notes)
-                }
-                Text(
-                    text = meta,
-                    color = DSColors.Muted,
-                    fontSize = 12.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+/** Streak numbers and the last 28 days as squares: done, missed, not scheduled. */
+@Composable
+private fun TaskProgress(task: TaskItem) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            StatPill("🔥 Streak", task.streak.toString(), Modifier.weight(1f))
+            StatPill("Best", task.bestStreak.toString(), Modifier.weight(1f))
+            StatPill("Done", "${task.totalDone}×", Modifier.weight(1f))
         }
-
-        if (task.isRecurring) {
-            Spacer(Modifier.width(8.dp))
-            val tag = if (task.streak > 1) "↻ ${task.streak}d" else "↻"
-            Surface(
-                color = DSColors.CardElevated,
-                shape = RoundedCornerShape(6.dp),
+        if (task.recent.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Text(
-                    tag,
-                    color = accentColor,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                )
+                task.recent.forEach { c ->
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .aspectRatio(1f)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(
+                                when (c) {
+                                    '1' -> DSColors.Green
+                                    '0' -> DSColors.Red.copy(alpha = 0.55f)
+                                    else -> DSColors.CardElevated
+                                }
+                            ),
+                    )
+                }
             }
+            Text("Last 28 days", color = DSColors.Muted, fontSize = 11.sp)
+        }
+    }
+}
+
+@Composable
+private fun StatPill(label: String, value: String, modifier: Modifier = Modifier) {
+    Surface(color = DSColors.CardElevated, shape = RoundedCornerShape(10.dp), modifier = modifier) {
+        Column(
+            modifier = Modifier.padding(vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(value, color = DSColors.Text, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            Text(label, color = DSColors.Muted, fontSize = 11.sp)
         }
     }
 }
@@ -907,14 +1005,12 @@ private fun TaskRow(
 @Composable
 private fun TaskEditorDialog(
     existing: TaskItem?,
-    defaultSection: String,
     defaultRepeatRule: String,
     onDismiss: () -> Unit,
-    onSave: (title: String, section: String, repeatRule: String, repeatDays: List<Int>, listName: String, priority: Int, notes: String) -> Unit,
+    onSave: (title: String, repeatRule: String, repeatDays: List<Int>, listName: String, priority: Int, notes: String, subtasks: List<Subtask>) -> Unit,
     onDelete: (() -> Unit)?,
 ) {
     var title by remember { mutableStateOf(existing?.title ?: "") }
-    var section by remember { mutableStateOf(existing?.section ?: defaultSection) }
     var repeatRule by remember { mutableStateOf(existing?.repeatRule ?: defaultRepeatRule) }
     var repeatDays by remember {
         mutableStateOf((existing?.repeatDays?.takeIf { it.isNotEmpty() } ?: listOf(1, 2, 3, 4, 5)).toSet())
@@ -922,6 +1018,8 @@ private fun TaskEditorDialog(
     var listName by remember { mutableStateOf(existing?.listName ?: "") }
     var priority by remember { mutableIntStateOf(existing?.priority ?: 0) }
     var notes by remember { mutableStateOf(existing?.notes ?: "") }
+    // New subtasks have an empty id; the server assigns one
+    val subtasks = remember { mutableStateListOf<Subtask>().apply { addAll(existing?.subtasks.orEmpty()) } }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -932,6 +1030,9 @@ private fun TaskEditorDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                if (existing != null && existing.isRecurring) {
+                    TaskProgress(existing)
+                }
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
@@ -939,22 +1040,6 @@ private fun TaskEditorDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TogglePill(
-                        label = "Tasks",
-                        selected = section == "general",
-                        accent = DSColors.Accent,
-                        onClick = { section = "general" },
-                        modifier = Modifier.weight(1f),
-                    )
-                    TogglePill(
-                        label = "🌙 Before sleep",
-                        selected = section == "before_sleep",
-                        accent = DSColors.Sleep,
-                        onClick = { section = "before_sleep" },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
                 Text("Repeat", color = DSColors.Muted, fontSize = 12.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     TogglePill("One-off", repeatRule == "none", DSColors.Accent, { repeatRule = "none" }, Modifier.weight(1f))
@@ -981,6 +1066,26 @@ private fun TaskEditorDialog(
                         }
                     }
                 }
+                Text("Subtasks", color = DSColors.Muted, fontSize = 12.sp)
+                subtasks.forEachIndexed { idx, sub ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = sub.title,
+                            onValueChange = { subtasks[idx] = sub.copy(title = it) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { subtasks.removeAt(idx) }) {
+                            Text("✕", color = DSColors.Muted)
+                        }
+                    }
+                }
+                OutlinedButton(
+                    onClick = { subtasks.add(Subtask(id = "", title = "")) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("+ Add subtask", color = DSColors.Accent)
+                }
                 Text("Priority", color = DSColors.Muted, fontSize = 12.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     TogglePill("None", priority == 0, DSColors.Muted, { priority = 0 }, Modifier.weight(1f))
@@ -999,7 +1104,7 @@ private fun TaskEditorDialog(
                     value = notes,
                     onValueChange = { notes = it },
                     label = { Text("Notes (optional)") },
-                    maxLines = 3,
+                    maxLines = 5,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -1007,7 +1112,10 @@ private fun TaskEditorDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    onSave(title, section, repeatRule, repeatDays.sorted(), listName, priority, notes)
+                    onSave(
+                        title, repeatRule, repeatDays.sorted(), listName, priority, notes,
+                        subtasks.filter { it.title.isNotBlank() },
+                    )
                 },
                 enabled = title.isNotBlank(),
             ) {

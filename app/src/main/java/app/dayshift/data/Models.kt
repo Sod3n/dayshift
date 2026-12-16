@@ -13,10 +13,16 @@ data class AppSettings(
     val timezone: String = ZoneId.systemDefault().id,
 )
 
+/** A checklist item of a task; [done] is for the shown day (recurring tasks) or for good (one-off). */
+data class Subtask(
+    val id: String,
+    val title: String,
+    val done: Boolean = false,
+)
+
 data class TaskItem(
     val id: String,
     val title: String,
-    val section: String, // "general" or "before_sleep"
     val isRecurring: Boolean,
     val repeatRule: String = if (isRecurring) "daily" else "none", // "none", "daily", "weekly"
     val repeatDays: List<Int> = emptyList(), // ISO 1=Mon..7=Sun
@@ -28,8 +34,28 @@ data class TaskItem(
     val completed: Boolean = false,
     val completedAt: String? = null,
     val streak: Int = 0,
+    val bestStreak: Int = 0,
+    val totalDone: Int = 0,
+    /** Last 28 days, oldest first: 1 done, 0 missed, - not scheduled or not over yet. */
+    val recent: String = "",
+    val subtasks: List<Subtask> = emptyList(),
 ) {
-    val isBeforeSleep: Boolean get() = section == "before_sleep"
+    val subtasksDone: Int get() = subtasks.count { it.done }
+
+    /** Local mirror of the server rule: checking the last open subtask completes the task,
+     *  unchecking one of a fully checked list reopens it. */
+    fun withSubtaskToggled(subtaskId: String): TaskItem {
+        if (subtasks.none { it.id == subtaskId }) return this
+        val allBefore = subtasks.all { it.done }
+        val next = subtasks.map { if (it.id == subtaskId) it.copy(done = !it.done) else it }
+        val allAfter = next.all { it.done }
+        val nextCompleted = when {
+            allAfter && !allBefore -> true
+            allBefore && !allAfter -> false
+            else -> completed
+        }
+        return copy(subtasks = next, completed = nextCompleted)
+    }
 }
 
 data class CounterEntry(
@@ -83,8 +109,6 @@ data class DaySnapshot(
     val tasks: List<TaskItem>,
     val upcomingCount: Int = 0,
 ) {
-    val beforeSleepTasks: List<TaskItem> get() = tasks.filter { it.isBeforeSleep }
-    val generalTasks: List<TaskItem> get() = tasks.filter { !it.isBeforeSleep }
     val pinnedCounters: List<CounterItem> get() = counters.filter { it.pinned }
 }
 
@@ -106,10 +130,14 @@ object DayShiftJson {
                 if (d in 1..7) repeatDays.add(d)
             }
         }
+        val subArr = obj.optJSONArray("subtasks") ?: JSONArray()
+        val subtasks = (0 until subArr.length()).map { i ->
+            val s = subArr.getJSONObject(i)
+            Subtask(id = s.getString("id"), title = s.optString("title", ""), done = s.optBoolean("done", false))
+        }
         return TaskItem(
             id = obj.getString("id"),
             title = obj.getString("title"),
-            section = obj.optString("section", "general"),
             isRecurring = repeatRule != "none",
             repeatRule = repeatRule,
             repeatDays = repeatDays,
@@ -121,6 +149,10 @@ object DayShiftJson {
             completed = obj.optBoolean("completed", false),
             completedAt = obj.optString("completed_at", "").takeIf { it.isNotEmpty() && !obj.isNull("completed_at") },
             streak = obj.optInt("streak", 0),
+            bestStreak = obj.optInt("best_streak", 0),
+            totalDone = obj.optInt("total_done", 0),
+            recent = obj.optString("recent", ""),
+            subtasks = subtasks,
         )
     }
 
@@ -233,7 +265,6 @@ object DayShiftJson {
             val o = JSONObject()
             o.put("id", t.id)
             o.put("title", t.title)
-            o.put("section", t.section)
             o.put("is_recurring", t.isRecurring)
             o.put("repeat_rule", t.repeatRule)
             val rArr = JSONArray()
@@ -247,6 +278,14 @@ object DayShiftJson {
             o.put("completed", t.completed)
             if (t.completedAt != null) o.put("completed_at", t.completedAt)
             o.put("streak", t.streak)
+            o.put("best_streak", t.bestStreak)
+            o.put("total_done", t.totalDone)
+            o.put("recent", t.recent)
+            val sArr = JSONArray()
+            t.subtasks.forEach { st ->
+                sArr.put(JSONObject().put("id", st.id).put("title", st.title).put("done", st.done))
+            }
+            o.put("subtasks", sArr)
             tasksArr.put(o)
         }
         root.put("tasks", tasksArr)

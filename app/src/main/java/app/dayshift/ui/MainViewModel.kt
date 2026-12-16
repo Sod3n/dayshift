@@ -11,6 +11,7 @@ import app.dayshift.data.ApiClient
 import app.dayshift.data.DayShiftJson
 import app.dayshift.data.DaySnapshot
 import app.dayshift.data.LocalStore
+import app.dayshift.data.Subtask
 import app.dayshift.data.TaskItem
 import app.dayshift.update.AppInstall
 import app.dayshift.update.AppUpdate
@@ -149,14 +150,33 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun toggleSubtask(task: TaskItem, subtask: Subtask) {
+        val snap = snapshot ?: return
+        val optimistic = snap.copy(
+            tasks = snap.tasks.map { if (it.id == task.id) it.withSubtaskToggled(subtask.id) else it }
+        )
+        snapshot = optimistic
+        if (optimistic.isToday) {
+            store.saveTodaySnapshot(optimistic)
+            DayShiftWidgetProvider.refreshWidgets(getApplication())
+        }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { api().toggleSubtask(subtask.id, date = snap.logicalDate, done = !subtask.done) }
+            }
+            res.onFailure { err -> errorMessage = err.message ?: "Failed to update subtask" }
+            refresh(selectedDate)
+        }
+    }
+
     fun createTask(
         title: String,
-        section: String,
         repeatRule: String,
         repeatDays: List<Int>,
         listName: String,
         priority: Int,
         notes: String,
+        subtasks: List<Subtask>,
     ) {
         if (title.isBlank()) return
         val due = if (repeatRule == "none" && selectedDate != null) selectedDate else null
@@ -165,13 +185,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 runCatching {
                     api().createTask(
                         title = title.trim(),
-                        section = section,
                         repeatRule = repeatRule,
                         repeatDays = repeatDays,
                         listName = listName.trim(),
                         priority = priority,
                         notes = notes.trim(),
                         dueDate = due,
+                        subtasks = subtasks,
                     )
                 }
             }
@@ -183,12 +203,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun updateTask(
         id: String,
         title: String,
-        section: String,
         repeatRule: String,
         repeatDays: List<Int>,
         listName: String,
         priority: Int,
         notes: String,
+        subtasks: List<Subtask>,
     ) {
         if (title.isBlank()) return
         viewModelScope.launch {
@@ -197,12 +217,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     api().updateTask(
                         id = id,
                         title = title.trim(),
-                        section = section,
                         repeatRule = repeatRule,
                         repeatDays = repeatDays,
                         listName = listName.trim(),
                         priority = priority,
                         notes = notes.trim(),
+                        subtasks = subtasks,
                     )
                 }
             }

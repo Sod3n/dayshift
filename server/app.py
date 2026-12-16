@@ -19,10 +19,16 @@ from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-VALID_SECTIONS = ("general", "before_sleep")
+# Tasks used to have a separate "before_sleep" section; it was merged into one list (API v3).
+# "section" is still accepted from older clients but every task is stored as "general".
 VALID_REPEAT_RULES = ("none", "daily", "weekly")
 VALID_DIRECTIONS = ("min", "max")
 MAX_BODY_BYTES = 256 * 1024
+MAX_SUBTASKS = 50
+RECENT_DAYS = 28
+API_VERSION = 3
+# Subtask checks of one-off tasks don't depend on the day: they use this key instead of a date.
+ONE_OFF_CHECK_KEY = ""
 
 
 def utc_now_iso(now: datetime | None = None) -> str:
@@ -177,6 +183,24 @@ class DayShiftStore:
 
             CREATE INDEX IF NOT EXISTS idx_completions_date ON task_completions(logical_date);
 
+            CREATE TABLE IF NOT EXISTS task_subtasks (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_subtasks_task ON task_subtasks(task_id, sort_order);
+
+            -- logical_date is the day for recurring tasks, '' for one-off tasks
+            CREATE TABLE IF NOT EXISTS subtask_checks (
+                subtask_id TEXT NOT NULL REFERENCES task_subtasks(id) ON DELETE CASCADE,
+                logical_date TEXT NOT NULL,
+                checked_at TEXT NOT NULL,
+                PRIMARY KEY (subtask_id, logical_date)
+            );
+
             CREATE TABLE IF NOT EXISTS counters (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -216,6 +240,25 @@ class DayShiftStore:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN list_name TEXT NOT NULL DEFAULT ''")
         if "priority" not in cols:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+
+        # Merge the old "before_sleep" section into the single task list, once:
+        # renumber sort_order so former before-sleep tasks come after the others.
+        merged = self._conn.execute(
+            "SELECT value FROM settings WHERE key = 'sections_merged'"
+        ).fetchone()
+        if not merged:
+            rows = self._conn.execute(
+                """
+                SELECT id FROM tasks
+                ORDER BY CASE section WHEN 'before_sleep' THEN 1 ELSE 0 END, sort_order, created_at
+                """
+            ).fetchall()
+            for rank, r in enumerate(rows):
+                self._conn.execute(
+                    "UPDATE tasks SET section = 'general', sort_order = ? WHERE id = ?",
+                    (rank * 10, r["id"]),
+                )
+            self._conn.execute("INSERT INTO settings (key, value) VALUES ('sections_merged', '1')")
 
         defaults = {
             "day_start_hour": str(self.default_day_start),
@@ -308,27 +351,81 @@ class DayShiftStore:
             return target.isoweekday() in (repeat_days or [1, 2, 3, 4, 5, 6, 7])
         return False
 
-    def _compute_streak(self, task_id: str, repeat_rule: str, repeat_days: list[int], ref_date: date) -> int:
+    def _task_stats(
+        self,
+        task_id: str,
+        repeat_rule: str,
+        repeat_days: list[int],
+        ref_date: date,
+        created_on: date,
+    ) -> dict[str, Any]:
+        """Streak, best streak, total completions and a recent-days string for a recurring task.
+
+        A streak counts done days in a row; a scheduled day that wasn't done breaks it, an
+        unscheduled day doesn't. ref_date itself never breaks the streak (the day isn't over).
+        recent has RECENT_DAYS chars ending at ref_date: 1 done, 0 missed, - not scheduled,
+        before the task existed, or ref_date not done yet.
+        """
         rows = self._conn.execute(
-            "SELECT logical_date FROM task_completions WHERE task_id = ? AND logical_date <= ? ORDER BY logical_date DESC",
-            (task_id, ref_date.isoformat()),
+            "SELECT logical_date FROM task_completions WHERE task_id = ?",
+            (task_id,),
         ).fetchall()
-        dates = {date.fromisoformat(r["logical_date"]) for r in rows}
-        if not dates:
-            return 0
+        all_dates = {date.fromisoformat(r["logical_date"]) for r in rows}
+        dates = {d for d in all_dates if d <= ref_date}
+        start = min([created_on, *dates]) if dates else created_on
+        one_day = timedelta(days=1)
+
         streak = 0
-        cursor = ref_date
-        # If today is scheduled and not yet completed, allow streak to count from previous scheduled day
-        if not self._task_scheduled_on(repeat_rule, repeat_days, cursor) or cursor not in dates:
-            cursor -= timedelta(days=1)
-        for _ in range(366):
-            if self._task_scheduled_on(repeat_rule, repeat_days, cursor):
-                if cursor in dates:
-                    streak += 1
-                else:
-                    break
-            cursor -= timedelta(days=1)
-        return streak
+        cursor = ref_date if ref_date in dates else ref_date - one_day
+        while cursor >= start:
+            if cursor in dates:
+                streak += 1
+            elif self._task_scheduled_on(repeat_rule, repeat_days, cursor):
+                break
+            cursor -= one_day
+
+        best = run = 0
+        cursor = start
+        while cursor < ref_date:
+            if cursor in dates:
+                run += 1
+                best = max(best, run)
+            elif self._task_scheduled_on(repeat_rule, repeat_days, cursor):
+                run = 0
+            cursor += one_day
+        best = max(best, streak)
+
+        recent = []
+        for offset in range(RECENT_DAYS - 1, -1, -1):
+            d = ref_date - timedelta(days=offset)
+            if d in dates:
+                recent.append("1")
+            elif d < start or d == ref_date or not self._task_scheduled_on(repeat_rule, repeat_days, d):
+                recent.append("-")
+            else:
+                recent.append("0")
+        return {
+            "streak": streak,
+            "best_streak": best,
+            "total_done": len(all_dates),
+            "recent": "".join(recent),
+        }
+
+    def _subtasks_for(self, task_id: str, check_key: str) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT s.id, s.title, s.sort_order, c.checked_at
+            FROM task_subtasks s
+            LEFT JOIN subtask_checks c ON c.subtask_id = s.id AND c.logical_date = ?
+            WHERE s.task_id = ?
+            ORDER BY s.sort_order, s.created_at
+            """,
+            (check_key, task_id),
+        ).fetchall()
+        return [
+            {"id": r["id"], "title": r["title"], "sort_order": r["sort_order"], "done": r["checked_at"] is not None}
+            for r in rows
+        ]
 
     def _parse_repeat_days(self, raw: str) -> list[int]:
         try:
@@ -351,15 +448,17 @@ class DayShiftStore:
         if is_recurring:
             completed_at = completion_map.get(row["id"])
             completed = completed_at is not None
-            streak = self._compute_streak(row["id"], repeat_rule, repeat_days, target_date)
+            created_on = date.fromisoformat(row["created_at"][:10])
+            stats = self._task_stats(row["id"], repeat_rule, repeat_days, target_date, created_on)
         else:
             completed = row["completed_date"] is not None
             completed_at = row["completed_at"]
-            streak = 0
+            stats = {"streak": 0, "best_streak": 0, "total_done": 1 if completed else 0, "recent": ""}
+        check_key = target_date.isoformat() if is_recurring else ONE_OFF_CHECK_KEY
         return {
             "id": row["id"],
             "title": row["title"],
-            "section": row["section"],
+            "section": "general",
             "is_recurring": is_recurring,
             "repeat_rule": repeat_rule,
             "repeat_days": repeat_days,
@@ -372,7 +471,8 @@ class DayShiftStore:
             "completed": completed,
             "completed_date": target_date.isoformat() if (is_recurring and completed) else row["completed_date"],
             "completed_at": completed_at,
-            "streak": streak,
+            **stats,
+            "subtasks": self._subtasks_for(row["id"], check_key),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -623,7 +723,6 @@ class DayShiftStore:
                 SELECT * FROM tasks
                 WHERE archived = 0
                 ORDER BY
-                    CASE section WHEN 'before_sleep' THEN 0 ELSE 1 END,
                     priority DESC,
                     is_recurring DESC,
                     sort_order ASC,
@@ -679,7 +778,7 @@ class DayShiftStore:
         with self._lock:
             where = "" if include_archived else "WHERE archived = 0"
             rows = self._conn.execute(
-                f"SELECT * FROM tasks {where} ORDER BY section, priority DESC, is_recurring DESC, sort_order ASC, created_at ASC"
+                f"SELECT * FROM tasks {where} ORDER BY priority DESC, is_recurring DESC, sort_order ASC, created_at ASC"
             ).fetchall()
             comp_rows = self._conn.execute(
                 "SELECT task_id, completed_at FROM task_completions WHERE logical_date = ?",
@@ -719,9 +818,7 @@ class DayShiftStore:
         title = str(payload.get("title", "")).strip()
         if not title:
             raise ValueError("title is required")
-        section = str(payload.get("section", "general")).strip()
-        if section not in VALID_SECTIONS:
-            raise ValueError(f"section must be one of {VALID_SECTIONS}")
+        subtasks = self._parse_subtasks(payload["subtasks"]) if "subtasks" in payload else []
         repeat_rule, repeat_days, is_recurring = self._normalize_repeat(payload)
         list_name = str(payload.get("list_name", "")).strip()
         priority = int(payload.get("priority", 0))
@@ -741,13 +838,14 @@ class DayShiftStore:
                 INSERT INTO tasks
                     (id, title, section, is_recurring, repeat_rule, repeat_days, list_name, priority,
                      notes, due_date, sort_order, archived, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                VALUES (?, ?, 'general', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                 """,
                 (
-                    task_id, title, section, is_recurring, repeat_rule, json.dumps(repeat_days),
+                    task_id, title, is_recurring, repeat_rule, json.dumps(repeat_days),
                     list_name, priority, notes, due_date, sort_order, now_iso, now_iso,
                 ),
             )
+            self._replace_subtasks(task_id, subtasks)
             self._conn.commit()
             row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             info = self.current_day_info()
@@ -764,11 +862,7 @@ class DayShiftStore:
                 title = str(payload["title"]).strip()
                 if not title:
                     raise ValueError("title cannot be empty")
-            section = existing["section"]
-            if "section" in payload:
-                section = str(payload["section"]).strip()
-                if section not in VALID_SECTIONS:
-                    raise ValueError(f"section must be one of {VALID_SECTIONS}")
+            subtasks = self._parse_subtasks(payload["subtasks"]) if "subtasks" in payload else None
             repeat_rule, repeat_days, is_recurring = self._normalize_repeat(
                 payload,
                 existing_rule=existing["repeat_rule"],
@@ -801,25 +895,187 @@ class DayShiftStore:
             self._conn.execute(
                 """
                 UPDATE tasks
-                SET title = ?, section = ?, is_recurring = ?, repeat_rule = ?, repeat_days = ?,
+                SET title = ?, section = 'general', is_recurring = ?, repeat_rule = ?, repeat_days = ?,
                     list_name = ?, priority = ?, notes = ?, due_date = ?, sort_order = ?,
                     archived = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
-                    title, section, is_recurring, repeat_rule, json.dumps(repeat_days),
+                    title, is_recurring, repeat_rule, json.dumps(repeat_days),
                     list_name, priority, notes, due_date, sort_order, archived, now_iso, task_id,
                 ),
             )
+            if subtasks is not None:
+                self._replace_subtasks(task_id, subtasks)
             self._conn.commit()
+            return self._task_on(task_id, None)
+
+    def _task_on(self, task_id: str, date_override: str | None) -> dict[str, Any] | None:
+        """Serializes one task as seen on date_override (default: the current logical day)."""
+        info = self.current_day_info()
+        target_str = validate_date_str(date_override, "date") or info.logical_date_str
+        with self._lock:
             row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            info = self.current_day_info()
+            if row is None:
+                return None
             comp = self._conn.execute(
                 "SELECT completed_at FROM task_completions WHERE task_id = ? AND logical_date = ?",
-                (task_id, info.logical_date_str),
+                (task_id, target_str),
             ).fetchone()
             comp_map = {task_id: comp["completed_at"]} if comp else {}
-            return self._serialize_task(row, info.logical_date, comp_map)
+            return self._serialize_task(row, date.fromisoformat(target_str), comp_map)
+
+    @staticmethod
+    def _parse_subtasks(raw: Any) -> list[dict[str, Any]]:
+        """Accepts ["title", ...] or [{"id"?: str, "title": str}, ...]; keeps the given order."""
+        if not isinstance(raw, list) or len(raw) > MAX_SUBTASKS:
+            raise ValueError(f"subtasks must be a list of at most {MAX_SUBTASKS} items")
+        out: list[dict[str, Any]] = []
+        for item in raw:
+            if isinstance(item, str):
+                item = {"title": item}
+            if not isinstance(item, dict):
+                raise ValueError("each subtask must be a string or an object with a title")
+            title = str(item.get("title", "")).strip()
+            if not title:
+                raise ValueError("subtask title cannot be empty")
+            sid = item.get("id")
+            out.append({"id": str(sid) if sid else None, "title": title})
+        return out
+
+    def _replace_subtasks(self, task_id: str, subtasks: list[dict[str, Any]]) -> None:
+        """Makes the task's subtasks exactly this list. Known ids keep their check history."""
+        existing = {
+            r["id"]
+            for r in self._conn.execute("SELECT id FROM task_subtasks WHERE task_id = ?", (task_id,)).fetchall()
+        }
+        keep: set[str] = set()
+        now_iso = utc_now_iso(self._now())
+        for order, item in enumerate(subtasks):
+            sid = item["id"]
+            if sid in existing and sid not in keep:
+                self._conn.execute(
+                    "UPDATE task_subtasks SET title = ?, sort_order = ? WHERE id = ?",
+                    (item["title"], order * 10, sid),
+                )
+            else:
+                sid = uuid.uuid4().hex[:12]
+                self._conn.execute(
+                    "INSERT INTO task_subtasks (id, task_id, title, sort_order, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (sid, task_id, item["title"], order * 10, now_iso),
+                )
+            keep.add(sid)
+        for sid in existing - keep:
+            self._conn.execute("DELETE FROM task_subtasks WHERE id = ?", (sid,))
+
+    def add_subtask(self, task_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        title = str(payload.get("title", "")).strip()
+        if not title:
+            raise ValueError("title is required")
+        with self._lock:
+            if self._conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone() is None:
+                return None
+            count, max_order = self._conn.execute(
+                "SELECT COUNT(*), COALESCE(MAX(sort_order), -10) FROM task_subtasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if count >= MAX_SUBTASKS:
+                raise ValueError(f"a task can have at most {MAX_SUBTASKS} subtasks")
+            self._conn.execute(
+                "INSERT INTO task_subtasks (id, task_id, title, sort_order, created_at) VALUES (?, ?, ?, ?, ?)",
+                (uuid.uuid4().hex[:12], task_id, title, int(max_order) + 10, utc_now_iso(self._now())),
+            )
+            self._conn.commit()
+        return self._task_on(task_id, None)
+
+    def update_subtask(self, subtask_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM task_subtasks WHERE id = ?", (subtask_id,)).fetchone()
+            if row is None:
+                return None
+            title = row["title"]
+            if "title" in payload:
+                title = str(payload["title"]).strip()
+                if not title:
+                    raise ValueError("title cannot be empty")
+            sort_order = int(payload.get("sort_order", row["sort_order"]))
+            self._conn.execute(
+                "UPDATE task_subtasks SET title = ?, sort_order = ? WHERE id = ?",
+                (title, sort_order, subtask_id),
+            )
+            self._conn.commit()
+        return self._task_on(row["task_id"], None)
+
+    def delete_subtask(self, subtask_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT task_id FROM task_subtasks WHERE id = ?", (subtask_id,)).fetchone()
+            if row is None:
+                return None
+            self._conn.execute("DELETE FROM task_subtasks WHERE id = ?", (subtask_id,))
+            self._conn.commit()
+        return self._task_on(row["task_id"], None)
+
+    def toggle_subtask(
+        self,
+        subtask_id: str,
+        date_override: str | None = None,
+        desired_done: bool | None = None,
+    ) -> dict[str, Any] | None:
+        """Checks or unchecks a subtask for a day and returns its task as seen that day.
+
+        Checking the last open subtask completes the task; unchecking one of a fully
+        checked list reopens it. A task completed by hand with open subtasks stays as is.
+        """
+        info = self.current_day_info()
+        target_str = validate_date_str(date_override, "date") or info.logical_date_str
+        with self._lock:
+            sub = self._conn.execute("SELECT * FROM task_subtasks WHERE id = ?", (subtask_id,)).fetchone()
+            if sub is None:
+                return None
+            task = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (sub["task_id"],)).fetchone()
+            key = target_str if task["repeat_rule"] != "none" else ONE_OFF_CHECK_KEY
+            before = self._subtasks_for(task["id"], key)
+            all_done_before = bool(before) and all(s["done"] for s in before)
+            currently = any(s["id"] == subtask_id and s["done"] for s in before)
+            new_done = (not currently) if desired_done is None else bool(desired_done)
+            if new_done and not currently:
+                self._conn.execute(
+                    "INSERT INTO subtask_checks (subtask_id, logical_date, checked_at) VALUES (?, ?, ?)",
+                    (subtask_id, key, utc_now_iso(self._now())),
+                )
+            elif not new_done and currently:
+                self._conn.execute(
+                    "DELETE FROM subtask_checks WHERE subtask_id = ? AND logical_date = ?",
+                    (subtask_id, key),
+                )
+            self._conn.commit()
+            after = self._subtasks_for(task["id"], key)
+            all_done_after = all(s["done"] for s in after)
+            if all_done_after and not all_done_before:
+                self.toggle_task(task["id"], target_str, True)
+            elif all_done_before and not all_done_after:
+                self.toggle_task(task["id"], target_str, False)
+        return self._task_on(task["id"], target_str)
+
+    def add_task_history(self, task_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        """Bulk-marks a recurring task done on past days, e.g. when importing from another app."""
+        raw = payload.get("done")
+        if not isinstance(raw, list) or len(raw) > 5000:
+            raise ValueError("done must be a list of YYYY-MM-DD dates")
+        days = sorted({validate_date_str(d, "done") for d in raw if d})
+        with self._lock:
+            row = self._conn.execute("SELECT repeat_rule FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is None:
+                return None
+            if row["repeat_rule"] == "none":
+                raise ValueError("history can only be added to recurring tasks")
+            now_iso = utc_now_iso(self._now())
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO task_completions (task_id, logical_date, completed_at) VALUES (?, ?, ?)",
+                [(task_id, d, now_iso) for d in days],
+            )
+            self._conn.commit()
+        return self._task_on(task_id, None)
 
     def toggle_task(
         self,
@@ -957,9 +1213,15 @@ def make_handler(store: DayShiftStore, api_token: str | None) -> type[BaseHTTPRe
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("X-DayShift-API", "2")
+            self.send_header("X-DayShift-API", str(API_VERSION))
             self.end_headers()
             self.wfile.write(raw)
+
+        def _send_task(self, task: dict[str, Any] | None, status: int = HTTPStatus.OK, what: str = "task") -> None:
+            if task is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"{what} not found"})
+            else:
+                self._send_json(status, task)
 
         def _read_json(self) -> dict[str, Any]:
             length_hdr = self.headers.get("Content-Length")
@@ -991,7 +1253,7 @@ def make_handler(store: DayShiftStore, api_token: str | None) -> type[BaseHTTPRe
             qs = parse_qs(parsed.query)
 
             if method == "GET" and path == "/health":
-                self._send_json(HTTPStatus.OK, {"ok": True, "service": "dayshift", "api_version": 2})
+                self._send_json(HTTPStatus.OK, {"ok": True, "service": "dayshift", "api_version": API_VERSION})
                 return
 
             if not self._authorized():
@@ -1027,6 +1289,15 @@ def make_handler(store: DayShiftStore, api_token: str | None) -> type[BaseHTTPRe
                         else:
                             self._send_json(HTTPStatus.OK, updated)
                         return
+                    if len(rest) == 2 and rest[1] == "subtasks" and method == "POST":
+                        self._send_task(store.add_subtask(task_id, self._read_json()), HTTPStatus.CREATED)
+                        return
+                    if len(rest) == 2 and rest[1] == "history" and method == "POST":
+                        self._send_task(store.add_task_history(task_id, self._read_json()))
+                        return
+                    if len(rest) == 1 and method == "GET":
+                        self._send_task(store._task_on(task_id, qs.get("date", [None])[0]))
+                        return
                     if len(rest) == 1 and method == "PATCH":
                         data = self._read_json()
                         updated = store.update_task(task_id, data)
@@ -1040,6 +1311,22 @@ def make_handler(store: DayShiftStore, api_token: str | None) -> type[BaseHTTPRe
                             self._send_json(HTTPStatus.OK, {"deleted": task_id})
                         else:
                             self._send_json(HTTPStatus.NOT_FOUND, {"error": "task not found"})
+                        return
+
+                # Subtasks: each call returns the parent task
+                if path.startswith("/api/subtasks/"):
+                    rest = path[len("/api/subtasks/") :].split("/")
+                    subtask_id = rest[0]
+                    if len(rest) == 2 and rest[1] == "toggle" and method == "POST":
+                        data = self._read_json()
+                        desired = data.get("done") if "done" in data else None
+                        self._send_task(store.toggle_subtask(subtask_id, data.get("date"), desired), what="subtask")
+                        return
+                    if len(rest) == 1 and method == "PATCH":
+                        self._send_task(store.update_subtask(subtask_id, self._read_json()), what="subtask")
+                        return
+                    if len(rest) == 1 and method == "DELETE":
+                        self._send_task(store.delete_subtask(subtask_id), what="subtask")
                         return
 
                 # General Numeric Counters

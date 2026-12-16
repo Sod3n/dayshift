@@ -1,7 +1,10 @@
 package app.dayshift
 
 import app.dayshift.data.DayShiftJson
+import app.dayshift.data.Subtask
+import app.dayshift.data.TaskItem
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -72,7 +75,14 @@ class ModelsTest {
                   "notes": "",
                   "sort_order": 0,
                   "completed": false,
-                  "streak": 3
+                  "streak": 3,
+                  "best_streak": 9,
+                  "total_done": 40,
+                  "recent": "1101111-",
+                  "subtasks": [
+                    {"id": "s1", "title": "Floss", "done": true},
+                    {"id": "s2", "title": "Brush", "done": false}
+                  ]
                 },
                 {
                   "id": "t2",
@@ -99,10 +109,37 @@ class ModelsTest {
         assertEquals(2, parsed.counters.size)
         assertEquals("650 left", parsed.counters[0].statusLabel())
         assertEquals("1000 to go", parsed.counters[1].statusLabel())
-        assertEquals(1, parsed.beforeSleepTasks.size)
-        assertEquals(listOf(1, 3, 5), parsed.generalTasks[0].repeatDays)
+        assertEquals(listOf(1, 3, 5), parsed.tasks[1].repeatDays)
+        val teeth = parsed.tasks[0]
+        assertEquals(9, teeth.bestStreak)
+        assertEquals(40, teeth.totalDone)
+        assertEquals("1101111-", teeth.recent)
+        assertEquals(listOf("Floss", "Brush"), teeth.subtasks.map { it.title })
+        assertEquals(1, teeth.subtasksDone)
+        assertTrue(parsed.tasks[1].subtasks.isEmpty())
 
         val reparsed = DayShiftJson.parseDaySnapshot(DayShiftJson.toJson(parsed))
         assertEquals(parsed, reparsed)
+    }
+
+    @Test
+    fun checkingLastSubtaskCompletesTaskAndUncheckingReopensIt() {
+        val task = TaskItem(
+            id = "t",
+            title = "Stretching",
+            isRecurring = true,
+            subtasks = listOf(Subtask("a", "Pancake", done = true), Subtask("b", "Cat-cow")),
+        )
+        val allDone = task.withSubtaskToggled("b")
+        assertTrue(allDone.completed)
+        assertTrue(allDone.subtasks.all { it.done })
+
+        val reopened = allDone.withSubtaskToggled("a")
+        assertFalse(reopened.completed)
+
+        // A task completed by hand with open subtasks stays completed when one is checked
+        val manual = task.copy(completed = true, subtasks = listOf(Subtask("a", "x"), Subtask("b", "y")))
+        assertTrue(manual.withSubtaskToggled("a").completed)
+        assertEquals(task, task.withSubtaskToggled("missing"))
     }
 }

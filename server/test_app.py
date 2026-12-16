@@ -78,7 +78,7 @@ class DayShiftApiTests(unittest.TestCase):
         status, body = self._req("GET", "/health", auth=False)
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
-        self.assertEqual(body["api_version"], 2)
+        self.assertEqual(body["api_version"], 3)
 
         status, _ = self._req("GET", "/api/today", auth=False)
         self.assertEqual(status, 401)
@@ -165,6 +165,81 @@ class DayShiftApiTests(unittest.TestCase):
         self.assertEqual([t["id"] for t in thu_today["tasks"]], [sleep_task["id"]])
         self.assertFalse(thu_today["tasks"][0]["completed"])
         self.assertEqual(thu_today["tasks"][0]["streak"], 1)
+        self.assertTrue(all(t["section"] == "general" for t in thu_today["tasks"]))
+
+    def test_subtasks_check_per_day_and_complete_parent(self) -> None:
+        _, task = self._req(
+            "POST",
+            "/api/tasks",
+            {"title": "Stretching", "repeat_rule": "daily", "subtasks": ["Pancake", {"title": "Cat-cow"}]},
+        )
+        self.assertEqual([s["title"] for s in task["subtasks"]], ["Pancake", "Cat-cow"])
+        first, second = (s["id"] for s in task["subtasks"])
+
+        status, after_one = self._req("POST", f"/api/subtasks/{first}/toggle")
+        self.assertEqual(status, 200)
+        self.assertEqual([s["done"] for s in after_one["subtasks"]], [True, False])
+        self.assertFalse(after_one["completed"])
+
+        _, after_two = self._req("POST", f"/api/subtasks/{second}/toggle", {"done": True})
+        self.assertTrue(after_two["completed"], "checking the last subtask completes the task")
+
+        _, reopened = self._req("POST", f"/api/subtasks/{second}/toggle", {"done": False})
+        self.assertFalse(reopened["completed"], "unchecking a fully checked list reopens the task")
+
+        # Editing the list keeps ids (and checks) of subtasks that stay, drops removed ones
+        _, edited = self._req(
+            "PATCH",
+            f"/api/tasks/{task['id']}",
+            {"subtasks": [{"id": first, "title": "Pancake (elevated)"}, "Wall angels"]},
+        )
+        self.assertEqual(edited["subtasks"][0]["id"], first)
+        self.assertTrue(edited["subtasks"][0]["done"])
+        self.assertEqual([s["title"] for s in edited["subtasks"]], ["Pancake (elevated)", "Wall angels"])
+
+        # Next logical day: checks reset for a recurring task
+        self.current_utc = datetime(2026, 12, 17, 4, 1, tzinfo=timezone.utc)
+        _, today = self._req("GET", "/api/today")
+        self.assertEqual([s["done"] for s in today["tasks"][0]["subtasks"]], [False, False])
+
+        # Subtask add / rename / delete
+        _, added = self._req("POST", f"/api/tasks/{task['id']}/subtasks", {"title": "Lat stretch"})
+        new_id = added["subtasks"][-1]["id"]
+        _, renamed = self._req("PATCH", f"/api/subtasks/{new_id}", {"title": "Lat stretch (door)"})
+        self.assertEqual(renamed["subtasks"][-1]["title"], "Lat stretch (door)")
+        _, deleted = self._req("DELETE", f"/api/subtasks/{new_id}")
+        self.assertEqual(len(deleted["subtasks"]), 2)
+        status, _ = self._req("POST", "/api/subtasks/missing/toggle")
+        self.assertEqual(status, 404)
+
+    def test_one_off_subtasks_keep_checks_across_days(self) -> None:
+        _, task = self._req("POST", "/api/tasks", {"title": "Shopping", "subtasks": ["Razors", "Cream"]})
+        self._req("POST", f"/api/subtasks/{task['subtasks'][0]['id']}/toggle")
+        self.current_utc = datetime(2026, 12, 17, 4, 1, tzinfo=timezone.utc)
+        _, today = self._req("GET", "/api/today")
+        shopping = next(t for t in today["tasks"] if t["id"] == task["id"])
+        self.assertEqual([s["done"] for s in shopping["subtasks"]], [True, False])
+
+    def test_history_import_streaks(self) -> None:
+        # Logical today is Wed 2026-12-16. Mon/Wed/Fri task.
+        _, task = self._req("POST", "/api/tasks", {"title": "Gym", "repeat_rule": "weekly", "repeat_days": [1, 3, 5]})
+        done = ["2026-11-30", "2026-12-02", "2026-12-04", "2026-12-07", "2026-12-11", "2026-12-12", "2026-12-14"]
+        status, with_history = self._req("POST", f"/api/tasks/{task['id']}/history", {"done": done})
+        self.assertEqual(status, 200)
+        # Missed Wed 12-09 breaks the run; Sat 12-12 is extra credit; today (Wed) isn't over yet
+        self.assertEqual(with_history["streak"], 3)
+        self.assertEqual(with_history["best_streak"], 4)
+        self.assertEqual(with_history["total_done"], 7)
+        self.assertEqual(len(with_history["recent"]), 28)
+        self.assertTrue(with_history["recent"].endswith("0-11-1--"), with_history["recent"])
+
+        _, toggled = self._req("POST", f"/api/tasks/{task['id']}/toggle")
+        self.assertEqual(toggled["streak"], 4)
+        self.assertTrue(toggled["recent"].endswith("0-11-1-1"))
+
+        _, oneoff = self._req("POST", "/api/tasks", {"title": "Once"})
+        status, _ = self._req("POST", f"/api/tasks/{oneoff['id']}/history", {"done": ["2026-12-01"]})
+        self.assertEqual(status, 400)
 
     def test_v1_database_migration(self) -> None:
         mig_path = os.path.join(self.tmp.name, "legacy.db")
@@ -198,6 +273,8 @@ class DayShiftApiTests(unittest.TestCase):
             self.assertEqual(snap["counters"][0]["quick_adds"], [150, 300])
             self.assertEqual(snap["counters"][0]["total"], 450)
             self.assertEqual(snap["tasks"][0]["repeat_rule"], "daily")
+            self.assertEqual(snap["tasks"][0]["section"], "general")
+            self.assertEqual(snap["tasks"][0]["subtasks"], [])
         finally:
             migrated.close()
 

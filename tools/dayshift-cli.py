@@ -102,7 +102,7 @@ def main() -> None:
 
     p_add = sub.add_parser("add-task", help="Create a task")
     p_add.add_argument("title")
-    p_add.add_argument("--section", choices=["general", "before_sleep"], default="general")
+    p_add.add_argument("--subtask", action="append", default=[], help="Checklist item; repeat for more")
     p_add.add_argument("--repeat", choices=["none", "daily", "weekly"], default="none")
     p_add.add_argument("--days", help="Comma-separated ISO weekdays 1=Mon..7=Sun for weekly repeat")
     p_add.add_argument("--list", dest="list_name", default="")
@@ -113,7 +113,7 @@ def main() -> None:
     p_edit = sub.add_parser("edit-task", help="Edit a task")
     p_edit.add_argument("id")
     p_edit.add_argument("--title")
-    p_edit.add_argument("--section", choices=["general", "before_sleep"])
+    p_edit.add_argument("--subtask", action="append", help="Replace the checklist; repeat for each item")
     p_edit.add_argument("--repeat", choices=["none", "daily", "weekly"])
     p_edit.add_argument("--days")
     p_edit.add_argument("--list", dest="list_name")
@@ -129,6 +129,15 @@ def main() -> None:
 
     p_del = sub.add_parser("del-task", help="Delete a task")
     p_del.add_argument("id")
+
+    p_check = sub.add_parser("check", help="Toggle a subtask (checklist item)")
+    p_check.add_argument("id", help="Subtask id")
+    p_check.add_argument("--date")
+    p_check.add_argument("--done", choices=["true", "false"])
+
+    p_hist = sub.add_parser("history", help="Mark a recurring task done on past days")
+    p_hist.add_argument("id")
+    p_hist.add_argument("dates", nargs="+", help="YYYY-MM-DD logical dates")
 
     p_counters = sub.add_parser("counters", help="List numeric counters")
     p_counters.add_argument("--date")
@@ -177,12 +186,12 @@ def main() -> None:
     elif args.cmd == "add-task":
         body: dict[str, Any] = {
             "title": args.title,
-            "section": args.section,
             "repeat_rule": args.repeat,
             "list_name": args.list_name,
             "priority": args.priority,
             "due_date": args.due_date,
             "notes": args.notes,
+            "subtasks": args.subtask,
         }
         if args.days:
             body["repeat_days"] = parse_csv_ints(args.days)
@@ -191,8 +200,8 @@ def main() -> None:
         patch: dict[str, Any] = {}
         if args.title is not None:
             patch["title"] = args.title
-        if args.section is not None:
-            patch["section"] = args.section
+        if args.subtask is not None:
+            patch["subtasks"] = args.subtask
         if args.repeat is not None:
             patch["repeat_rule"] = args.repeat
         if args.days is not None:
@@ -217,6 +226,15 @@ def main() -> None:
         res = api_call("POST", f"/api/tasks/{args.id}/toggle", body)
     elif args.cmd == "del-task":
         res = api_call("DELETE", f"/api/tasks/{args.id}")
+    elif args.cmd == "check":
+        body = {}
+        if args.date:
+            body["date"] = args.date
+        if args.done is not None:
+            body["done"] = args.done == "true"
+        res = api_call("POST", f"/api/subtasks/{args.id}/toggle", body)
+    elif args.cmd == "history":
+        res = api_call("POST", f"/api/tasks/{args.id}/history", {"done": args.dates})
     elif args.cmd == "counters":
         res = api_call("GET", "/api/counters", query={"date": args.date})
     elif args.cmd == "add-counter":

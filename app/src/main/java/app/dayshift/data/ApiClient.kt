@@ -59,17 +59,16 @@ class ApiClient(
     // Tasks
     fun createTask(
         title: String,
-        section: String,
         repeatRule: String,
         repeatDays: List<Int> = emptyList(),
         listName: String = "",
         priority: Int = 0,
         notes: String = "",
         dueDate: String? = null,
+        subtasks: List<Subtask> = emptyList(),
     ): TaskItem {
         val body = JSONObject().apply {
             put("title", title)
-            put("section", section)
             put("repeat_rule", repeatRule)
             if (repeatRule == "weekly") {
                 val arr = JSONArray()
@@ -80,6 +79,7 @@ class ApiClient(
             put("priority", priority)
             put("notes", notes)
             if (!dueDate.isNullOrBlank() && repeatRule == "none") put("due_date", dueDate)
+            put("subtasks", subtasksJson(subtasks))
         }
         return DayShiftJson.parseTask(JSONObject(request("POST", "/api/tasks", body)))
     }
@@ -87,16 +87,15 @@ class ApiClient(
     fun updateTask(
         id: String,
         title: String,
-        section: String,
         repeatRule: String,
         repeatDays: List<Int>,
         listName: String,
         priority: Int,
         notes: String,
+        subtasks: List<Subtask>,
     ): TaskItem {
         val body = JSONObject().apply {
             put("title", title)
-            put("section", section)
             put("repeat_rule", repeatRule)
             val arr = JSONArray()
             repeatDays.forEach { arr.put(it) }
@@ -104,8 +103,29 @@ class ApiClient(
             put("list_name", listName)
             put("priority", priority)
             put("notes", notes)
+            put("subtasks", subtasksJson(subtasks))
         }
         return DayShiftJson.parseTask(JSONObject(request("PATCH", "/api/tasks/$id", body)))
+    }
+
+    /** Subtasks with an empty id are new; the server keeps ids (and their checks) of the others. */
+    private fun subtasksJson(subtasks: List<Subtask>): JSONArray {
+        val arr = JSONArray()
+        subtasks.filter { it.title.isNotBlank() }.forEach { st ->
+            val o = JSONObject().put("title", st.title.trim())
+            if (st.id.isNotBlank()) o.put("id", st.id)
+            arr.put(o)
+        }
+        return arr
+    }
+
+    /** Checks or unchecks a subtask for [date] (default: today); returns the parent task. */
+    fun toggleSubtask(id: String, date: String? = null, done: Boolean? = null): TaskItem {
+        val body = JSONObject().apply {
+            if (!date.isNullOrBlank()) put("date", date)
+            if (done != null) put("done", done)
+        }
+        return DayShiftJson.parseTask(JSONObject(request("POST", "/api/subtasks/$id/toggle", body)))
     }
 
     fun toggleTask(id: String, date: String? = null, completed: Boolean? = null): TaskItem {

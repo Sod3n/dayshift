@@ -1,11 +1,13 @@
 # DayShift
 
-Personal Android tasks, before-sleep checklist, and general daily numeric counters with a customizable day rollover (default **6:00 AM** local time) instead of midnight.
+Personal Android tasks with checklists and streaks, plus general daily numeric counters with a customizable day rollover (default **6:00 AM** local time) instead of midnight.
 
-- **No midnight cutoff:** At 2:30 AM it is still your current day—before-sleep tasks stay active and late-night counter entries (calories, water, protein, etc.) log to the right day until 6:00 AM.
+- **No midnight cutoff:** At 2:30 AM it is still your current day—bedtime tasks stay active and late-night counter entries (calories, water, protein, etc.) log to the right day until 6:00 AM.
 - **General numeric counters:** Create any daily counter with custom unit, target, direction (`min` goal or `max` limit), quick-add buttons, entry log, and home-screen widget pinning.
-- **Flexible tasks:** `🌙 Before sleep` and `Tasks & Daily` sections, one-off / daily / weekly-by-weekday recurrence, lists/tags, and priority levels.
-- **Interactive Android home-screen widget:** Scrollable checklist with 1-tap check-off, pinned counter progress bar + quick-add button, secondary pinned counters summary, and automatic refresh at your rollover hour.
+- **Flexible tasks:** one list with one-off / daily / weekly-by-weekday recurrence, lists/tags, and priority levels.
+- **Subtasks:** checklist items you can tick one by one (per day for recurring tasks); ticking the last one completes the task.
+- **Progress:** current streak, best streak, total completions and the last 28 days for every recurring task.
+- **Interactive Android home-screen widget:** Scrollable checklist with 1-tap check-off (subtasks too), pinned counter progress bar + quick-add button, secondary pinned counters summary, and automatic refresh at your rollover hour.
 - **In-app GitHub Releases auto-updater:** Pull new versions right inside the app with signature verification.
 - **Clean REST API + CLI:** Zero-dependency Python + SQLite backend (`server/app.py`) so both the Android app and AI agents/scripts can read and edit tasks and counters.
 
@@ -37,7 +39,11 @@ SSH_HOST=your-vps DOMAIN=your-host.example ./server/deploy/deploy.sh
 All `/api/*` endpoints require `Authorization: Bearer <DAYSHIFT_TOKEN>`:
 
 - `GET /api/today[?date=YYYY-MM-DD]` — full logical day snapshot (tasks, counters, settings, next reset time)
-- `GET/POST /api/tasks`, `PATCH/DELETE /api/tasks/{id}`, `POST /api/tasks/{id}/toggle`
+- `GET/POST /api/tasks`, `GET/PATCH/DELETE /api/tasks/{id}`, `POST /api/tasks/{id}/toggle`
+  - tasks carry `subtasks` (`[{id, title, done}]`), `streak`, `best_streak`, `total_done` and `recent` (last 28 days: `1` done, `0` missed, `-` not scheduled)
+  - create/`PATCH` with `"subtasks": ["title", {"id": "…", "title": "…"}]` to set the whole checklist (known ids keep their checks)
+- `POST /api/tasks/{id}/subtasks`, `PATCH/DELETE /api/subtasks/{id}`, `POST /api/subtasks/{id}/toggle` (`{"date"?, "done"?}`)
+- `POST /api/tasks/{id}/history` — `{"done": ["YYYY-MM-DD", …]}` marks a recurring task done on past days (imports)
 - `GET/POST /api/counters`, `GET/PATCH/DELETE /api/counters/{id}`
 - `POST /api/counters/{id}/entries`, `PATCH/DELETE /api/counter-entries/{entry_id}`
 - `GET/PATCH /api/settings` — `day_start_hour` (0..12), `timezone`

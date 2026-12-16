@@ -48,6 +48,13 @@ class LocalStore(context: Context) {
         return next
     }
 
+    fun optimisticallyToggleSubtask(taskId: String, subtaskId: String): DaySnapshot? {
+        val snap = loadCachedToday() ?: return null
+        val next = snap.copy(tasks = snap.tasks.map { t -> if (t.id == taskId) t.withSubtaskToggled(subtaskId) else t })
+        saveTodaySnapshot(next)
+        return next
+    }
+
     fun optimisticallyAddCounterEntry(counterId: String, amount: Int): DaySnapshot? {
         val snap = loadCachedToday() ?: return null
         val updatedCounters = snap.counters.map { c ->

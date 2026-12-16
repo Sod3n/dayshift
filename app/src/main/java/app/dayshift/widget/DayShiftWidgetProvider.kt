@@ -40,15 +40,30 @@ class DayShiftWidgetProvider : AppWidgetProvider() {
         when (intent.action) {
             ACTION_TOGGLE_TASK -> {
                 val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: return
+                val subtaskId = intent.getStringExtra(EXTRA_SUBTASK_ID)
                 val store = LocalStore(context)
-                store.optimisticallyToggleTask(taskId)
+                // Send the state we want (not a blind toggle) so double taps can't flip it back
+                val before = store.loadCachedToday()?.tasks?.firstOrNull { it.id == taskId }
+                val wantDone = if (subtaskId != null) {
+                    before?.subtasks?.firstOrNull { it.id == subtaskId }?.done?.not()
+                } else {
+                    before?.completed?.not()
+                }
+                if (subtaskId != null) {
+                    store.optimisticallyToggleSubtask(taskId, subtaskId)
+                } else {
+                    store.optimisticallyToggleTask(taskId)
+                }
                 refreshWidgets(context)
                 val pending = goAsync()
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
                         if (store.isConfigured) {
                             val api = ApiClient(store.serverUrl, store.apiToken)
-                            runCatching { api.toggleTask(taskId) }
+                            runCatching {
+                                if (subtaskId != null) api.toggleSubtask(subtaskId, done = wantDone)
+                                else api.toggleTask(taskId, completed = wantDone)
+                            }
                             syncFromServer(context)
                         }
                     } finally {
@@ -94,6 +109,7 @@ class DayShiftWidgetProvider : AppWidgetProvider() {
         const val ACTION_QUICK_COUNTER = "app.dayshift.widget.ACTION_QUICK_COUNTER"
         const val ACTION_REFRESH = "app.dayshift.widget.ACTION_REFRESH"
         const val EXTRA_TASK_ID = "task_id"
+        const val EXTRA_SUBTASK_ID = "subtask_id"
         const val EXTRA_COUNTER_ID = "counter_id"
         const val EXTRA_AMOUNT = "amount"
 
