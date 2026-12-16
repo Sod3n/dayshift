@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DayShift</string>
+    <string name="widget_name">DayShift Today</string>
+    <string name="widget_description">Tasks, before-sleep checklist, and calorie counter on your custom day cycle</string>
+</resources>

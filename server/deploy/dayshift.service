@@ -1,0 +1,22 @@
+[Unit]
+Description=DayShift Personal Tasks & Calorie API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dayshift
+Group=dayshift
+WorkingDirectory=/opt/dayshift
+EnvironmentFile=/etc/dayshift/env
+ExecStart=/usr/bin/python3 /opt/dayshift/app.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/dayshift
+
+[Install]
+WantedBy=multi-user.target

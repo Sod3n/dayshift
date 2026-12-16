@@ -1,0 +1,12 @@
+# Disable HTTP/3 (UDP 443) so VPN services on UDP 443 are unaffected
+{
+	servers {
+		protocols h1 h2
+	}
+}
+
+# Replace DOMAIN with your domain or <ip-dashed>.sslip.io
+DOMAIN {
+	encode gzip
+	reverse_proxy 127.0.0.1:8787
+}

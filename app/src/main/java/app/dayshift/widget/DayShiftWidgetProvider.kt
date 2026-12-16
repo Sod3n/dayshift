@@ -1,0 +1,276 @@
+package app.dayshift.widget
+
+import android.app.AlarmManager
+import android.app.PendingIntent
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.view.View
+import android.widget.RemoteViews
+import app.dayshift.MainActivity
+import app.dayshift.R
+import app.dayshift.data.ApiClient
+import app.dayshift.data.DayShiftJson
+import app.dayshift.data.LocalStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import java.time.Instant
+import java.time.OffsetDateTime
+
+class DayShiftWidgetProvider : AppWidgetProvider() {
+
+    override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+        renderAll(context, appWidgetManager, appWidgetIds)
+        val pending = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                syncFromServer(context)
+            } finally {
+                pending.finish()
+            }
+        }
+    }
+
+    override fun onReceive(context: Context, intent: Intent) {
+        super.onReceive(context, intent)
+        when (intent.action) {
+            ACTION_TOGGLE_TASK -> {
+                val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: return
+                val store = LocalStore(context)
+                store.optimisticallyToggleTask(taskId)
+                refreshWidgets(context)
+                val pending = goAsync()
+                CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        if (store.isConfigured) {
+                            val api = ApiClient(store.serverUrl, store.apiToken)
+                            runCatching { api.toggleTask(taskId) }
+                            syncFromServer(context)
+                        }
+                    } finally {
+                        pending.finish()
+                    }
+                }
+            }
+            ACTION_QUICK_CAL -> {
+                val kcal = intent.getIntExtra(EXTRA_KCAL, 200)
+                val store = LocalStore(context)
+                store.optimisticallyAddCalorie(kcal)
+                refreshWidgets(context)
+                val pending = goAsync()
+                CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        if (store.isConfigured) {
+                            val api = ApiClient(store.serverUrl, store.apiToken)
+                            runCatching { api.addCalorie(kcal, "Quick +$kcal") }
+                            syncFromServer(context)
+                        }
+                    } finally {
+                        pending.finish()
+                    }
+                }
+            }
+            ACTION_REFRESH -> {
+                val pending = goAsync()
+                CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        syncFromServer(context)
+                    } finally {
+                        pending.finish()
+                    }
+                }
+            }
+        }
+    }
+
+    companion object {
+        const val ACTION_TOGGLE_TASK = "app.dayshift.widget.ACTION_TOGGLE_TASK"
+        const val ACTION_QUICK_CAL = "app.dayshift.widget.ACTION_QUICK_CAL"
+        const val ACTION_REFRESH = "app.dayshift.widget.ACTION_REFRESH"
+        const val EXTRA_TASK_ID = "task_id"
+        const val EXTRA_KCAL = "kcal"
+
+        fun refreshWidgets(context: Context) {
+            val mgr = AppWidgetManager.getInstance(context)
+            val ids = mgr.getAppWidgetIds(ComponentName(context, DayShiftWidgetProvider::class.java))
+            if (ids.isEmpty()) return
+            renderAll(context, mgr, ids)
+            @Suppress("DEPRECATION")
+            mgr.notifyAppWidgetViewDataChanged(ids, R.id.widget_task_list)
+        }
+
+        private fun syncFromServer(context: Context) {
+            val store = LocalStore(context)
+            if (!store.isConfigured) {
+                refreshWidgets(context)
+                return
+            }
+            runCatching {
+                val raw = ApiClient(store.serverUrl, store.apiToken).getTodayRaw()
+                store.saveTodayRaw(raw)
+                val snap = DayShiftJson.parseDaySnapshot(raw)
+                scheduleNextRollover(context, snap.nextResetAt)
+            }
+            refreshWidgets(context)
+        }
+
+        fun scheduleNextRollover(context: Context, nextResetIso: String) {
+            if (nextResetIso.isBlank()) return
+            val triggerMs = runCatching {
+                OffsetDateTime.parse(nextResetIso).toInstant().toEpochMilli() + 5_000L
+            }.getOrNull() ?: return
+            if (triggerMs <= Instant.now().toEpochMilli()) return
+            val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val intent = Intent(context, DayShiftWidgetProvider::class.java).apply {
+                action = ACTION_REFRESH
+            }
+            val pi = PendingIntent.getBroadcast(
+                context,
+                9001,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            am.setAndAllowWhileIdle(AlarmManager.RTC, triggerMs, pi)
+        }
+
+        private fun renderAll(context: Context, mgr: AppWidgetManager, ids: IntArray) {
+            val store = LocalStore(context)
+            val snapshot = store.loadCachedToday()
+
+            for (appWidgetId in ids) {
+                val rv = RemoteViews(context.packageName, R.layout.widget_dayshift)
+
+                if (snapshot != null) {
+                    val dateLabel = DayShiftJson.formatLogicalDate(snapshot.logicalDate)
+                    val title = if (snapshot.isLateNight) "$dateLabel · 🌙" else dateLabel
+                    rv.setTextViewText(R.id.widget_date, title)
+
+                    val cal = snapshot.calories
+                    val leftText = if (cal.remainingKcal >= 0) "${cal.remainingKcal} left" else "${-cal.remainingKcal} over"
+                    rv.setTextViewText(R.id.widget_cal_text, "${cal.totalKcal} / ${cal.targetKcal} kcal · $leftText")
+                    val pct = if (cal.targetKcal > 0) ((cal.totalKcal * 100) / cal.targetKcal).coerceIn(0, 100) else 0
+                    rv.setProgressBar(R.id.widget_cal_progress, 100, pct, false)
+
+                    val quickKcal = snapshot.settings.quickCalories.getOrElse(1) {
+                        snapshot.settings.quickCalories.firstOrNull() ?: 200
+                    }
+                    rv.setTextViewText(R.id.widget_btn_quick_cal, "+$quickKcal")
+
+                    val quickCalIntent = Intent(context, DayShiftWidgetProvider::class.java).apply {
+                        action = ACTION_QUICK_CAL
+                        putExtra(EXTRA_KCAL, quickKcal)
+                    }
+                    rv.setOnClickPendingIntent(
+                        R.id.widget_btn_quick_cal,
+                        PendingIntent.getBroadcast(
+                            context,
+                            appWidgetId * 10 + 1,
+                            quickCalIntent,
+                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                        ),
+                    )
+
+                    val hasTasks = snapshot.tasks.isNotEmpty()
+                    rv.setViewVisibility(R.id.widget_task_list, if (hasTasks) View.VISIBLE else View.GONE)
+                    rv.setViewVisibility(R.id.widget_empty, if (hasTasks) View.GONE else View.VISIBLE)
+                    if (!hasTasks) {
+                        rv.setTextViewText(R.id.widget_empty, "All clear — tap + Task to add")
+                    }
+                } else {
+                    rv.setTextViewText(R.id.widget_date, "DayShift")
+                    rv.setTextViewText(R.id.widget_cal_text, "Not connected")
+                    rv.setProgressBar(R.id.widget_cal_progress, 100, 0, false)
+                    rv.setViewVisibility(R.id.widget_task_list, View.GONE)
+                    rv.setViewVisibility(R.id.widget_empty, View.VISIBLE)
+                    rv.setTextViewText(R.id.widget_empty, "Tap to configure server & API token")
+                }
+
+                // Header date opens main app
+                val openMain = Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                val openMainPi = PendingIntent.getActivity(
+                    context,
+                    appWidgetId * 10 + 2,
+                    openMain,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                rv.setOnClickPendingIntent(R.id.widget_date, openMainPi)
+                rv.setOnClickPendingIntent(R.id.widget_empty, openMainPi)
+
+                // + Task opens MainActivity directly into Add Task dialog
+                val addTaskIntent = Intent(context, MainActivity::class.java).apply {
+                    action = MainActivity.ACTION_ADD_TASK
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                rv.setOnClickPendingIntent(
+                    R.id.widget_btn_add_task,
+                    PendingIntent.getActivity(
+                        context,
+                        appWidgetId * 10 + 3,
+                        addTaskIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    ),
+                )
+
+                // + kcal opens MainActivity directly into Add Calorie dialog
+                val addCalIntent = Intent(context, MainActivity::class.java).apply {
+                    action = MainActivity.ACTION_ADD_CALORIE
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                rv.setOnClickPendingIntent(
+                    R.id.widget_btn_add_cal,
+                    PendingIntent.getActivity(
+                        context,
+                        appWidgetId * 10 + 4,
+                        addCalIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    ),
+                )
+
+                // Refresh button
+                val refreshIntent = Intent(context, DayShiftWidgetProvider::class.java).apply {
+                    action = ACTION_REFRESH
+                }
+                rv.setOnClickPendingIntent(
+                    R.id.widget_btn_refresh,
+                    PendingIntent.getBroadcast(
+                        context,
+                        appWidgetId * 10 + 5,
+                        refreshIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    ),
+                )
+
+                // Bind scrollable ListView adapter
+                val serviceIntent = Intent(context, DayShiftWidgetService::class.java).apply {
+                    putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
+                    data = Uri.parse(toUri(Intent.URI_INTENT_SCHEME))
+                }
+                @Suppress("DEPRECATION")
+                rv.setRemoteAdapter(R.id.widget_task_list, serviceIntent)
+                rv.setEmptyView(R.id.widget_task_list, R.id.widget_empty)
+
+                // Explicit Intent + FLAG_MUTABLE required on Android 14+ for collection item fillInIntent
+                val toggleTemplate = Intent(context, DayShiftWidgetProvider::class.java).apply {
+                    action = ACTION_TOGGLE_TASK
+                }
+                rv.setPendingIntentTemplate(
+                    R.id.widget_task_list,
+                    PendingIntent.getBroadcast(
+                        context,
+                        appWidgetId * 10 + 6,
+                        toggleTemplate,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+                    ),
+                )
+
+                mgr.updateAppWidget(appWidgetId, rv)
+            }
+        }
+    }
+}

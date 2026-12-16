@@ -1,0 +1,31 @@
+# Android / Gradle
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+.kotlin/
+captures/
+*.jks
+*.keystore
+*.apk
+
+# Python / Server
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.db
+*.sqlite
+*.sqlite3
+.env
+.pytest_cache/
+
+# Local secrets / personal config (never commit!)
+.dayshift/
+secrets/
+*.local.json
+
+# OS
+.DS_Store
