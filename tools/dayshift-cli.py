@@ -86,17 +86,27 @@ def api_call(method: str, path: str, body: dict[str, Any] | None = None, query: 
         sys.exit(f"HTTP {err.code}: {err.read().decode('utf-8', errors='replace')}")
 
 
+def parse_csv_ints(s: str) -> list[int]:
+    return [int(x.strip()) for x in s.split(",") if x.strip()]
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="DayShift CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    p_today = sub.add_parser("today", help="Get today's tasks and calories")
+    p_today = sub.add_parser("today", help="Get today's tasks and counters")
     p_today.add_argument("--date", help="Logical date YYYY-MM-DD")
+
+    p_tasks = sub.add_parser("tasks", help="List all tasks")
+    p_tasks.add_argument("--all", action="store_true", help="Include archived")
 
     p_add = sub.add_parser("add-task", help="Create a task")
     p_add.add_argument("title")
     p_add.add_argument("--section", choices=["general", "before_sleep"], default="general")
-    p_add.add_argument("--recurring", action="store_true")
+    p_add.add_argument("--repeat", choices=["none", "daily", "weekly"], default="none")
+    p_add.add_argument("--days", help="Comma-separated ISO weekdays 1=Mon..7=Sun for weekly repeat")
+    p_add.add_argument("--list", dest="list_name", default="")
+    p_add.add_argument("--priority", type=int, default=0, choices=[0, 1, 2, 3])
     p_add.add_argument("--due", dest="due_date", help="Logical date YYYY-MM-DD")
     p_add.add_argument("--notes", default="")
 
@@ -104,7 +114,11 @@ def main() -> None:
     p_edit.add_argument("id")
     p_edit.add_argument("--title")
     p_edit.add_argument("--section", choices=["general", "before_sleep"])
-    p_edit.add_argument("--recurring", choices=["true", "false"])
+    p_edit.add_argument("--repeat", choices=["none", "daily", "weekly"])
+    p_edit.add_argument("--days")
+    p_edit.add_argument("--list", dest="list_name")
+    p_edit.add_argument("--priority", type=int, choices=[0, 1, 2, 3])
+    p_edit.add_argument("--due", dest="due_date")
     p_edit.add_argument("--notes")
     p_edit.add_argument("--archive", action="store_true")
 
@@ -116,18 +130,41 @@ def main() -> None:
     p_del = sub.add_parser("del-task", help="Delete a task")
     p_del.add_argument("id")
 
-    p_cal = sub.add_parser("add-cal", help="Log calories")
-    p_cal.add_argument("kcal", type=int)
-    p_cal.add_argument("label", nargs="?", default="")
-    p_cal.add_argument("--date")
+    p_counters = sub.add_parser("counters", help="List numeric counters")
+    p_counters.add_argument("--date")
 
-    p_del_cal = sub.add_parser("del-cal", help="Delete a calorie entry")
-    p_del_cal.add_argument("id")
+    p_add_c = sub.add_parser("add-counter", help="Create a numeric counter")
+    p_add_c.add_argument("name")
+    p_add_c.add_argument("--unit", default="")
+    p_add_c.add_argument("--target", type=int, default=0)
+    p_add_c.add_argument("--direction", choices=["min", "max"], default="min")
+    p_add_c.add_argument("--quick", help="Comma-separated quick-add amounts, e.g. 100,250,500")
+    p_add_c.add_argument("--unpinned", action="store_true")
+
+    p_edit_c = sub.add_parser("edit-counter", help="Edit a numeric counter")
+    p_edit_c.add_argument("id")
+    p_edit_c.add_argument("--name")
+    p_edit_c.add_argument("--unit")
+    p_edit_c.add_argument("--target", type=int)
+    p_edit_c.add_argument("--direction", choices=["min", "max"])
+    p_edit_c.add_argument("--quick")
+    p_edit_c.add_argument("--pinned", choices=["true", "false"])
+
+    p_del_c = sub.add_parser("del-counter", help="Delete a numeric counter")
+    p_del_c.add_argument("id")
+
+    p_log = sub.add_parser("log", help="Add an entry to a numeric counter")
+    p_log.add_argument("counter_id")
+    p_log.add_argument("amount", type=int)
+    p_log.add_argument("label", nargs="?", default="")
+    p_log.add_argument("--date")
+
+    p_del_e = sub.add_parser("del-entry", help="Delete a counter entry")
+    p_del_e.add_argument("id")
 
     p_set = sub.add_parser("settings", help="Get or update settings")
     p_set.add_argument("--day-start", type=int)
     p_set.add_argument("--tz")
-    p_set.add_argument("--target", type=int)
 
     p_sum = sub.add_parser("summary", help="Multi-day summary")
     p_sum.add_argument("--days", type=int, default=7)
@@ -135,33 +172,44 @@ def main() -> None:
     args = p.parse_args()
     if args.cmd == "today":
         res = api_call("GET", "/api/today", query={"date": args.date})
+    elif args.cmd == "tasks":
+        res = api_call("GET", "/api/tasks", query={"include_archived": "1" if args.all else "0"})
     elif args.cmd == "add-task":
-        res = api_call(
-            "POST",
-            "/api/tasks",
-            {
-                "title": args.title,
-                "section": args.section,
-                "is_recurring": args.recurring,
-                "due_date": args.due_date,
-                "notes": args.notes,
-            },
-        )
+        body: dict[str, Any] = {
+            "title": args.title,
+            "section": args.section,
+            "repeat_rule": args.repeat,
+            "list_name": args.list_name,
+            "priority": args.priority,
+            "due_date": args.due_date,
+            "notes": args.notes,
+        }
+        if args.days:
+            body["repeat_days"] = parse_csv_ints(args.days)
+        res = api_call("POST", "/api/tasks", body)
     elif args.cmd == "edit-task":
         patch: dict[str, Any] = {}
         if args.title is not None:
             patch["title"] = args.title
         if args.section is not None:
             patch["section"] = args.section
-        if args.recurring is not None:
-            patch["is_recurring"] = args.recurring == "true"
+        if args.repeat is not None:
+            patch["repeat_rule"] = args.repeat
+        if args.days is not None:
+            patch["repeat_days"] = parse_csv_ints(args.days)
+        if args.list_name is not None:
+            patch["list_name"] = args.list_name
+        if args.priority is not None:
+            patch["priority"] = args.priority
+        if args.due_date is not None:
+            patch["due_date"] = args.due_date
         if args.notes is not None:
             patch["notes"] = args.notes
         if args.archive:
             patch["archived"] = True
         res = api_call("PATCH", f"/api/tasks/{args.id}", patch)
     elif args.cmd == "toggle":
-        body: dict[str, Any] = {}
+        body = {}
         if args.date:
             body["date"] = args.date
         if args.done is not None:
@@ -169,23 +217,51 @@ def main() -> None:
         res = api_call("POST", f"/api/tasks/{args.id}/toggle", body)
     elif args.cmd == "del-task":
         res = api_call("DELETE", f"/api/tasks/{args.id}")
-    elif args.cmd == "add-cal":
-        body = {"kcal": args.kcal}
+    elif args.cmd == "counters":
+        res = api_call("GET", "/api/counters", query={"date": args.date})
+    elif args.cmd == "add-counter":
+        body = {
+            "name": args.name,
+            "unit": args.unit,
+            "target": args.target,
+            "direction": args.direction,
+            "pinned": not args.unpinned,
+        }
+        if args.quick:
+            body["quick_adds"] = parse_csv_ints(args.quick)
+        res = api_call("POST", "/api/counters", body)
+    elif args.cmd == "edit-counter":
+        patch = {}
+        if args.name is not None:
+            patch["name"] = args.name
+        if args.unit is not None:
+            patch["unit"] = args.unit
+        if args.target is not None:
+            patch["target"] = args.target
+        if args.direction is not None:
+            patch["direction"] = args.direction
+        if args.quick is not None:
+            patch["quick_adds"] = parse_csv_ints(args.quick)
+        if args.pinned is not None:
+            patch["pinned"] = args.pinned == "true"
+        res = api_call("PATCH", f"/api/counters/{args.id}", patch)
+    elif args.cmd == "del-counter":
+        res = api_call("DELETE", f"/api/counters/{args.id}")
+    elif args.cmd == "log":
+        body = {"amount": args.amount}
         if args.label:
             body["label"] = args.label
         if args.date:
             body["date"] = args.date
-        res = api_call("POST", "/api/calories", body)
-    elif args.cmd == "del-cal":
-        res = api_call("DELETE", f"/api/calories/{args.id}")
+        res = api_call("POST", f"/api/counters/{args.counter_id}/entries", body)
+    elif args.cmd == "del-entry":
+        res = api_call("DELETE", f"/api/counter-entries/{args.id}")
     elif args.cmd == "settings":
         patch = {}
         if args.day_start is not None:
             patch["day_start_hour"] = args.day_start
         if args.tz is not None:
             patch["timezone"] = args.tz
-        if args.target is not None:
-            patch["calorie_target"] = args.target
         res = api_call("PATCH", "/api/settings", patch) if patch else api_call("GET", "/api/settings")
     elif args.cmd == "summary":
         res = api_call("GET", "/api/summary", query={"days": args.days})

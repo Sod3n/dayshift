@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -60,35 +59,53 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.dayshift.BuildConfig
-import app.dayshift.data.CalorieEntry
+import app.dayshift.data.CounterEntry
+import app.dayshift.data.CounterItem
 import app.dayshift.data.DayShiftJson
 import app.dayshift.data.DaySnapshot
 import app.dayshift.data.TaskItem
 import org.json.JSONObject
 import java.time.ZoneId
+import java.util.Locale
 
-enum class QuickDialog {
-    NONE,
-    ADD_TASK,
-    ADD_SLEEP_TASK,
-    ADD_CALORIE,
+sealed interface QuickAction {
+    data object AddTask : QuickAction
+    data class LogCounter(val counterId: String?) : QuickAction
 }
+
+private enum class TaskDialogMode { NONE, GENERAL, SLEEP }
 
 @Composable
 fun DayShiftRoot(
     vm: MainViewModel,
-    initialQuickDialog: QuickDialog = QuickDialog.NONE,
-    onQuickDialogConsumed: () -> Unit = {},
+    initialQuickAction: QuickAction? = null,
+    onQuickActionConsumed: () -> Unit = {},
 ) {
     var showSettings by remember { mutableStateOf(!vm.isConfigured) }
-    var activeDialog by remember { mutableStateOf(QuickDialog.NONE) }
+    var addTaskMode by remember { mutableStateOf(TaskDialogMode.NONE) }
     var editingTask by remember { mutableStateOf<TaskItem?>(null) }
+    var showCreateCounter by remember { mutableStateOf(false) }
+    var editingCounter by remember { mutableStateOf<CounterItem?>(null) }
+    var loggingCounter by remember { mutableStateOf<CounterItem?>(null) }
 
-    LaunchedEffect(initialQuickDialog) {
-        if (initialQuickDialog != QuickDialog.NONE && vm.isConfigured) {
+    LaunchedEffect(initialQuickAction, vm.snapshot) {
+        if (initialQuickAction != null && vm.isConfigured) {
             showSettings = false
-            activeDialog = initialQuickDialog
-            onQuickDialogConsumed()
+            when (initialQuickAction) {
+                QuickAction.AddTask -> {
+                    addTaskMode = TaskDialogMode.GENERAL
+                    onQuickActionConsumed()
+                }
+                is QuickAction.LogCounter -> {
+                    val counters = vm.snapshot?.counters.orEmpty()
+                    val target = counters.firstOrNull { it.id == initialQuickAction.counterId }
+                        ?: counters.firstOrNull()
+                    if (target != null) {
+                        loggingCounter = target
+                        onQuickActionConsumed()
+                    }
+                }
+            }
         }
     }
 
@@ -103,23 +120,25 @@ fun DayShiftRoot(
             TodayScreen(
                 vm = vm,
                 onOpenSettings = { showSettings = true },
-                onAddTask = { activeDialog = QuickDialog.ADD_TASK },
-                onAddSleepTask = { activeDialog = QuickDialog.ADD_SLEEP_TASK },
-                onAddCalorie = { activeDialog = QuickDialog.ADD_CALORIE },
+                onAddTask = { addTaskMode = TaskDialogMode.GENERAL },
+                onAddSleepTask = { addTaskMode = TaskDialogMode.SLEEP },
                 onEditTask = { editingTask = it },
+                onCreateCounter = { showCreateCounter = true },
+                onEditCounter = { editingCounter = it },
+                onLogCounter = { loggingCounter = it },
             )
         }
 
-        if (activeDialog == QuickDialog.ADD_TASK || activeDialog == QuickDialog.ADD_SLEEP_TASK) {
-            val defaultSleep = activeDialog == QuickDialog.ADD_SLEEP_TASK
+        if (addTaskMode != TaskDialogMode.NONE) {
+            val isSleep = addTaskMode == TaskDialogMode.SLEEP
             TaskEditorDialog(
                 existing = null,
-                defaultSection = if (defaultSleep) "before_sleep" else "general",
-                defaultRecurring = defaultSleep,
-                onDismiss = { activeDialog = QuickDialog.NONE },
-                onSave = { title, section, recurring, notes ->
-                    vm.createTask(title, section, recurring, notes)
-                    activeDialog = QuickDialog.NONE
+                defaultSection = if (isSleep) "before_sleep" else "general",
+                defaultRepeatRule = if (isSleep) "daily" else "none",
+                onDismiss = { addTaskMode = TaskDialogMode.NONE },
+                onSave = { title, section, repeatRule, repeatDays, listName, priority, notes ->
+                    vm.createTask(title, section, repeatRule, repeatDays, listName, priority, notes)
+                    addTaskMode = TaskDialogMode.NONE
                 },
                 onDelete = null,
             )
@@ -129,10 +148,10 @@ fun DayShiftRoot(
             TaskEditorDialog(
                 existing = task,
                 defaultSection = task.section,
-                defaultRecurring = task.isRecurring,
+                defaultRepeatRule = task.repeatRule,
                 onDismiss = { editingTask = null },
-                onSave = { title, section, recurring, notes ->
-                    vm.updateTask(task.id, title, section, recurring, notes)
+                onSave = { title, section, repeatRule, repeatDays, listName, priority, notes ->
+                    vm.updateTask(task.id, title, section, repeatRule, repeatDays, listName, priority, notes)
                     editingTask = null
                 },
                 onDelete = {
@@ -142,12 +161,40 @@ fun DayShiftRoot(
             )
         }
 
-        if (activeDialog == QuickDialog.ADD_CALORIE) {
-            AddCalorieDialog(
-                onDismiss = { activeDialog = QuickDialog.NONE },
-                onAdd = { kcal, label ->
-                    vm.addCalorie(kcal, label)
-                    activeDialog = QuickDialog.NONE
+        if (showCreateCounter) {
+            CounterEditorDialog(
+                existing = null,
+                onDismiss = { showCreateCounter = false },
+                onSave = { name, unit, target, direction, quickAdds, pinned ->
+                    vm.createCounter(name, unit, target, direction, quickAdds, pinned)
+                    showCreateCounter = false
+                },
+                onDelete = null,
+            )
+        }
+
+        editingCounter?.let { c ->
+            CounterEditorDialog(
+                existing = c,
+                onDismiss = { editingCounter = null },
+                onSave = { name, unit, target, direction, quickAdds, pinned ->
+                    vm.updateCounter(c.id, name, unit, target, direction, quickAdds, pinned)
+                    editingCounter = null
+                },
+                onDelete = {
+                    vm.deleteCounter(c.id)
+                    editingCounter = null
+                },
+            )
+        }
+
+        loggingCounter?.let { c ->
+            LogCounterDialog(
+                counter = c,
+                onDismiss = { loggingCounter = null },
+                onLog = { amount, label ->
+                    vm.addCounterEntry(c.id, amount, label)
+                    loggingCounter = null
                 },
             )
         }
@@ -160,11 +207,13 @@ private fun TodayScreen(
     onOpenSettings: () -> Unit,
     onAddTask: () -> Unit,
     onAddSleepTask: () -> Unit,
-    onAddCalorie: () -> Unit,
     onEditTask: (TaskItem) -> Unit,
+    onCreateCounter: () -> Unit,
+    onEditCounter: (CounterItem) -> Unit,
+    onLogCounter: (CounterItem) -> Unit,
 ) {
     val snap = vm.snapshot
-    var showCalLog by remember { mutableStateOf(false) }
+    var expandedCounters by remember { mutableStateOf(setOf<String>()) }
 
     Scaffold(
         containerColor = DSColors.Bg,
@@ -188,7 +237,6 @@ private fun TodayScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Header bar with logical date navigation
             item {
                 HeaderBar(
                     snapshot = snap,
@@ -201,7 +249,6 @@ private fun TodayScreen(
                 )
             }
 
-            // Update banner (if a newer GitHub Release exists)
             item {
                 UpdateBanner(
                     state = vm.updateState,
@@ -209,7 +256,6 @@ private fun TodayScreen(
                 )
             }
 
-            // Error banner
             vm.errorMessage?.let { err ->
                 item {
                     Surface(
@@ -251,24 +297,79 @@ private fun TodayScreen(
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text("Could not load today's data", color = DSColors.Muted)
                                 Spacer(Modifier.height(12.dp))
-                                Button(onClick = { vm.refresh() }) {
-                                    Text("Retry")
-                                }
+                                Button(onClick = { vm.refresh() }) { Text("Retry") }
                             }
                         }
                     }
                 }
             } else {
-                // Calorie Counter Card
+                // Counters Section Header + Cards
                 item {
-                    CalorieCard(
-                        snapshot = snap,
-                        expanded = showCalLog,
-                        onToggleExpand = { showCalLog = !showCalLog },
-                        onQuickAdd = { kcal -> vm.addCalorie(kcal, "Quick +$kcal") },
-                        onCustomAdd = onAddCalorie,
-                        onDeleteEntry = { vm.deleteCalorie(it.id) },
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "Counters",
+                            color = DSColors.Muted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Surface(
+                            color = DSColors.CardElevated,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, DSColors.Border),
+                            modifier = Modifier.clickable(onClick = onCreateCounter),
+                        ) {
+                            Text(
+                                "+ Counter",
+                                color = DSColors.Amber,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+
+                if (snap.counters.isEmpty()) {
+                    item {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = DSColors.Card),
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, DSColors.Border),
+                        ) {
+                            Text(
+                                "No counters yet — tap + Counter for calories, water, protein, etc.",
+                                color = DSColors.Muted,
+                                fontSize = 13.sp,
+                                modifier = Modifier.padding(16.dp),
+                            )
+                        }
+                    }
+                } else {
+                    snap.counters.forEach { counter ->
+                        item(key = "counter_${counter.id}") {
+                            val isExpanded = counter.id in expandedCounters
+                            CounterCard(
+                                counter = counter,
+                                timezone = snap.settings.timezone,
+                                expanded = isExpanded,
+                                onToggleExpand = {
+                                    expandedCounters = if (isExpanded) {
+                                        expandedCounters - counter.id
+                                    } else {
+                                        expandedCounters + counter.id
+                                    }
+                                },
+                                onQuickAdd = { amount -> vm.addCounterEntry(counter.id, amount) },
+                                onCustomLog = { onLogCounter(counter) },
+                                onEditCounter = { onEditCounter(counter) },
+                                onDeleteEntry = { vm.deleteCounterEntry(it.id) },
+                            )
+                        }
+                    }
                 }
 
                 // Before Sleep Section
@@ -291,7 +392,7 @@ private fun TodayScreen(
                 item {
                     SectionCard(
                         title = "Tasks & Daily",
-                        subtitle = null,
+                        subtitle = if (snap.upcomingCount > 0) "${snap.upcomingCount} scheduled for later" else null,
                         tasks = snap.generalTasks,
                         containerColor = DSColors.Card,
                         borderColor = DSColors.Border,
@@ -319,46 +420,44 @@ private fun HeaderBar(
     onRefresh: () -> Unit,
     onSettings: () -> Unit,
 ) {
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        SmallChipButton("‹", onClick = onPrev)
+        Spacer(Modifier.width(8.dp))
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .clickable(onClick = onToday),
         ) {
-            SmallChipButton("‹", onClick = onPrev)
-            Spacer(Modifier.width(8.dp))
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .clickable(onClick = onToday),
-            ) {
-                val title = snapshot?.let { DayShiftJson.formatLogicalDate(it.logicalDate) } ?: "DayShift"
-                Text(
-                    text = title,
-                    color = DSColors.Text,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                val subtitle = when {
-                    snapshot == null -> "Custom day cycle"
-                    snapshot.isLateNight -> "🌙 Late night · still ${snapshot.logicalDate} until ${snapshot.settings.dayStartHour}:00"
-                    snapshot.isToday -> "Day resets at ${snapshot.settings.dayStartHour}:00 AM"
-                    else -> "Viewing ${snapshot.logicalDate} · tap to return to today"
-                }
-                Text(
-                    text = subtitle,
-                    color = if (snapshot?.isLateNight == true) DSColors.Sleep else DSColors.Muted,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            val title = snapshot?.let { DayShiftJson.formatLogicalDate(it.logicalDate) } ?: "DayShift"
+            Text(
+                text = title,
+                color = DSColors.Text,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            val subtitle = when {
+                snapshot == null -> "Custom day cycle"
+                snapshot.isLateNight -> "🌙 Late night · still ${snapshot.logicalDate} until ${snapshot.settings.dayStartHour}:00"
+                snapshot.isToday -> "Day resets at ${snapshot.settings.dayStartHour}:00 AM"
+                else -> "Viewing ${snapshot.logicalDate} · tap to return to today"
             }
-            Spacer(Modifier.width(6.dp))
-            SmallChipButton("›", onClick = onNext)
-            Spacer(Modifier.width(6.dp))
-            SmallChipButton(if (isLoading) "…" else "↻", onClick = onRefresh)
-            Spacer(Modifier.width(6.dp))
-            SmallChipButton("⚙", onClick = onSettings)
+            Text(
+                text = subtitle,
+                color = if (snapshot?.isLateNight == true) DSColors.Sleep else DSColors.Muted,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
+        Spacer(Modifier.width(6.dp))
+        SmallChipButton("›", onClick = onNext)
+        Spacer(Modifier.width(6.dp))
+        SmallChipButton(if (isLoading) "…" else "↻", onClick = onRefresh)
+        Spacer(Modifier.width(6.dp))
+        SmallChipButton("⚙", onClick = onSettings)
     }
 }
 
@@ -429,11 +528,7 @@ private fun UpdateBanner(
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(1.dp, DSColors.Accent.copy(alpha = 0.4f)),
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                ) {
+                Column(modifier = Modifier.fillMaxWidth().padding(14.dp)) {
                     Text(
                         "Downloading v${state.release.version} (${(state.progress * 100).toInt()}%)...",
                         color = DSColors.Text,
@@ -454,18 +549,30 @@ private fun UpdateBanner(
 }
 
 @Composable
-private fun CalorieCard(
-    snapshot: DaySnapshot,
+private fun CounterCard(
+    counter: CounterItem,
+    timezone: String,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
     onQuickAdd: (Int) -> Unit,
-    onCustomAdd: () -> Unit,
-    onDeleteEntry: (CalorieEntry) -> Unit,
+    onCustomLog: () -> Unit,
+    onEditCounter: () -> Unit,
+    onDeleteEntry: (CounterEntry) -> Unit,
 ) {
-    val cal = snapshot.calories
-    val over = cal.remainingKcal < 0
-    val progress = if (cal.targetKcal > 0) (cal.totalKcal.toFloat() / cal.targetKcal).coerceIn(0f, 1f) else 0f
-    val barColor = if (over) DSColors.Red else DSColors.Amber
+    val barColor = when {
+        !counter.hasTarget -> DSColors.Accent
+        counter.isMaxLimit && counter.remaining < 0 -> DSColors.Red
+        counter.isMaxLimit -> DSColors.Amber
+        counter.remaining <= 0 -> DSColors.Green
+        else -> DSColors.Accent
+    }
+    val statusColor = when {
+        !counter.hasTarget -> DSColors.Muted
+        counter.isMaxLimit && counter.remaining < 0 -> DSColors.Red
+        counter.isMaxLimit -> DSColors.Green
+        counter.remaining <= 0 -> DSColors.Green
+        else -> DSColors.Muted
+    }
 
     Card(
         colors = CardDefaults.cardColors(containerColor = DSColors.Card),
@@ -480,47 +587,78 @@ private fun CalorieCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Calories", color = DSColors.Muted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            counter.name,
+                            color = DSColors.Muted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        if (counter.pinned) {
+                            Text(" · Widget", color = DSColors.Accent, fontSize = 11.sp)
+                        }
+                    }
                     Row(verticalAlignment = Alignment.Bottom) {
                         Text(
-                            "${cal.totalKcal}",
+                            "${counter.total}",
                             color = DSColors.Text,
                             fontSize = 26.sp,
                             fontWeight = FontWeight.Bold,
                         )
-                        Text(
-                            " / ${cal.targetKcal} kcal",
-                            color = DSColors.Muted,
-                            fontSize = 14.sp,
-                            modifier = Modifier.padding(bottom = 3.dp),
-                        )
+                        val suffix = if (counter.hasTarget) {
+                            " / ${counter.target}${counter.unitSuffix}"
+                        } else {
+                            counter.unitSuffix
+                        }
+                        if (suffix.isNotEmpty()) {
+                            Text(
+                                suffix,
+                                color = DSColors.Muted,
+                                fontSize = 14.sp,
+                                modifier = Modifier.padding(bottom = 3.dp),
+                            )
+                        }
                     }
                 }
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
-                        text = if (over) "${-cal.remainingKcal} over" else "${cal.remainingKcal} left",
-                        color = if (over) DSColors.Red else DSColors.Green,
+                        text = counter.statusLabel(),
+                        color = statusColor,
                         fontWeight = FontWeight.SemiBold,
-                        fontSize = 14.sp,
+                        fontSize = 13.sp,
                     )
-                    Text(
-                        text = "${cal.entries.size} log${if (cal.entries.size == 1) "" else "s"} ${if (expanded) "▲" else "▼"}",
-                        color = DSColors.Muted,
-                        fontSize = 11.sp,
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "${counter.entries.size} log${if (counter.entries.size == 1) "" else "s"} ${if (expanded) "▲" else "▼"}",
+                            color = DSColors.Muted,
+                            fontSize = 11.sp,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Edit",
+                            color = DSColors.Accent,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clickable(onClick = onEditCounter)
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                        )
+                    }
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
-            LinearProgressIndicator(
-                progress = { progress },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(8.dp)
-                    .clip(RoundedCornerShape(4.dp)),
-                color = barColor,
-                trackColor = DSColors.CardElevated,
-            )
+            if (counter.hasTarget) {
+                Spacer(Modifier.height(10.dp))
+                LinearProgressIndicator(
+                    progress = { counter.progressFraction() },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp)
+                        .clip(RoundedCornerShape(4.dp)),
+                    color = barColor,
+                    trackColor = DSColors.CardElevated,
+                )
+            }
 
             Spacer(Modifier.height(12.dp))
             Row(
@@ -529,7 +667,7 @@ private fun CalorieCard(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                snapshot.settings.quickCalories.forEach { amount ->
+                counter.quickAdds.forEach { amount ->
                     Surface(
                         color = DSColors.CardElevated,
                         shape = RoundedCornerShape(10.dp),
@@ -537,7 +675,7 @@ private fun CalorieCard(
                         modifier = Modifier.clickable { onQuickAdd(amount) },
                     ) {
                         Text(
-                            "+$amount",
+                            if (amount > 0) "+$amount" else "$amount",
                             color = DSColors.Amber,
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 13.sp,
@@ -549,7 +687,7 @@ private fun CalorieCard(
                     color = DSColors.Accent.copy(alpha = 0.16f),
                     shape = RoundedCornerShape(10.dp),
                     border = BorderStroke(1.dp, DSColors.Accent.copy(alpha = 0.5f)),
-                    modifier = Modifier.clickable(onClick = onCustomAdd),
+                    modifier = Modifier.clickable(onClick = onCustomLog),
                 ) {
                     Text(
                         "+ Custom",
@@ -565,17 +703,17 @@ private fun CalorieCard(
                 Spacer(Modifier.height(12.dp))
                 HorizontalDivider(color = DSColors.Border)
                 Spacer(Modifier.height(8.dp))
-                if (cal.entries.isEmpty()) {
-                    Text("No food logged for ${cal.logicalDate} yet.", color = DSColors.Muted, fontSize = 13.sp)
+                if (counter.entries.isEmpty()) {
+                    Text("No entries logged for ${counter.logicalDate} yet.", color = DSColors.Muted, fontSize = 13.sp)
                 } else {
-                    cal.entries.reversed().forEach { entry ->
+                    counter.entries.reversed().forEach { entry ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            val timeStr = DayShiftJson.formatLocalTime(entry.loggedAt, snapshot.settings.timezone)
+                            val timeStr = DayShiftJson.formatLocalTime(entry.loggedAt, timezone)
                             Text(
                                 timeStr,
                                 color = DSColors.Muted,
@@ -591,8 +729,8 @@ private fun CalorieCard(
                                 modifier = Modifier.weight(1f),
                             )
                             Text(
-                                text = if (entry.kcal > 0) "+${entry.kcal}" else "${entry.kcal}",
-                                color = if (entry.kcal > 0) DSColors.Amber else DSColors.Green,
+                                text = if (entry.amount > 0) "+${entry.amount}" else "${entry.amount}",
+                                color = if (entry.amount > 0) DSColors.Amber else DSColors.Green,
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 13.sp,
                             )
@@ -671,7 +809,9 @@ private fun SectionCard(
             if (tasks.isEmpty()) {
                 Text(emptyText, color = DSColors.Muted, fontSize = 13.sp)
             } else {
-                val sorted = tasks.sortedWith(compareBy<TaskItem>({ it.completed }, { !it.isRecurring }, { it.sortOrder }))
+                val sorted = tasks.sortedWith(
+                    compareBy<TaskItem>({ it.completed }, { -it.priority }, { !it.isRecurring }, { it.sortOrder })
+                )
                 sorted.forEachIndexed { idx, task ->
                     if (idx > 0) HorizontalDivider(color = DSColors.Border.copy(alpha = 0.6f))
                     TaskRow(
@@ -693,6 +833,13 @@ private fun TaskRow(
     onToggle: () -> Unit,
     onEdit: () -> Unit,
 ) {
+    val ringColor = when {
+        task.completed -> accentColor
+        task.priority == 3 -> DSColors.Red
+        task.priority == 2 -> DSColors.Amber
+        task.priority == 1 -> DSColors.Accent
+        else -> DSColors.Muted
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -700,13 +847,12 @@ private fun TaskRow(
             .padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // Big easy-to-hit checkbox circle
         Box(
             modifier = Modifier
                 .size(26.dp)
                 .clip(CircleShape)
                 .background(if (task.completed) accentColor else Color.Transparent)
-                .border(2.dp, if (task.completed) accentColor else DSColors.Muted, CircleShape)
+                .border(2.dp, ringColor, CircleShape)
                 .clickable(onClick = onToggle),
             contentAlignment = Alignment.Center,
         ) {
@@ -723,9 +869,14 @@ private fun TaskRow(
                 fontSize = 15.sp,
                 textDecoration = if (task.completed) TextDecoration.LineThrough else TextDecoration.None,
             )
-            if (task.notes.isNotBlank()) {
+            if (task.listName.isNotBlank() || task.notes.isNotBlank()) {
+                val meta = buildString {
+                    if (task.listName.isNotBlank()) append(task.listName)
+                    if (task.listName.isNotBlank() && task.notes.isNotBlank()) append(" · ")
+                    if (task.notes.isNotBlank()) append(task.notes)
+                }
                 Text(
-                    text = task.notes,
+                    text = meta,
                     color = DSColors.Muted,
                     fontSize = 12.sp,
                     maxLines = 2,
@@ -757,14 +908,19 @@ private fun TaskRow(
 private fun TaskEditorDialog(
     existing: TaskItem?,
     defaultSection: String,
-    defaultRecurring: Boolean,
+    defaultRepeatRule: String,
     onDismiss: () -> Unit,
-    onSave: (title: String, section: String, isRecurring: Boolean, notes: String) -> Unit,
+    onSave: (title: String, section: String, repeatRule: String, repeatDays: List<Int>, listName: String, priority: Int, notes: String) -> Unit,
     onDelete: (() -> Unit)?,
 ) {
     var title by remember { mutableStateOf(existing?.title ?: "") }
     var section by remember { mutableStateOf(existing?.section ?: defaultSection) }
-    var recurring by remember { mutableStateOf(existing?.isRecurring ?: defaultRecurring) }
+    var repeatRule by remember { mutableStateOf(existing?.repeatRule ?: defaultRepeatRule) }
+    var repeatDays by remember {
+        mutableStateOf((existing?.repeatDays?.takeIf { it.isNotEmpty() } ?: listOf(1, 2, 3, 4, 5)).toSet())
+    }
+    var listName by remember { mutableStateOf(existing?.listName ?: "") }
+    var priority by remember { mutableIntStateOf(existing?.priority ?: 0) }
     var notes by remember { mutableStateOf(existing?.notes ?: "") }
 
     AlertDialog(
@@ -772,7 +928,10 @@ private fun TaskEditorDialog(
         containerColor = DSColors.Card,
         title = { Text(if (existing == null) "New task" else "Edit task", color = DSColors.Text) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
@@ -781,32 +940,61 @@ private fun TaskEditorDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val isGeneral = section == "general"
-                    SectionTogglePill(
+                    TogglePill(
                         label = "Tasks",
-                        selected = isGeneral,
+                        selected = section == "general",
                         accent = DSColors.Accent,
                         onClick = { section = "general" },
                         modifier = Modifier.weight(1f),
                     )
-                    SectionTogglePill(
+                    TogglePill(
                         label = "🌙 Before sleep",
-                        selected = !isGeneral,
+                        selected = section == "before_sleep",
                         accent = DSColors.Sleep,
                         onClick = { section = "before_sleep" },
                         modifier = Modifier.weight(1f),
                     )
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Repeat every day", color = DSColors.Text, fontSize = 14.sp)
-                        Text("Auto-resets at your day start hour", color = DSColors.Muted, fontSize = 11.sp)
-                    }
-                    Switch(checked = recurring, onCheckedChange = { recurring = it })
+                Text("Repeat", color = DSColors.Muted, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TogglePill("One-off", repeatRule == "none", DSColors.Accent, { repeatRule = "none" }, Modifier.weight(1f))
+                    TogglePill("Daily", repeatRule == "daily", DSColors.Accent, { repeatRule = "daily" }, Modifier.weight(1f))
+                    TogglePill("Weekly", repeatRule == "weekly", DSColors.Accent, { repeatRule = "weekly" }, Modifier.weight(1f))
                 }
+                if (repeatRule == "weekly") {
+                    val dayLabels = listOf(1 to "M", 2 to "T", 3 to "W", 4 to "T", 5 to "F", 6 to "S", 7 to "S")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        dayLabels.forEach { (dayNum, lbl) ->
+                            val sel = dayNum in repeatDays
+                            TogglePill(
+                                label = lbl,
+                                selected = sel,
+                                accent = DSColors.Sleep,
+                                onClick = {
+                                    repeatDays = if (sel && repeatDays.size > 1) repeatDays - dayNum else repeatDays + dayNum
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+                Text("Priority", color = DSColors.Muted, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TogglePill("None", priority == 0, DSColors.Muted, { priority = 0 }, Modifier.weight(1f))
+                    TogglePill("Low", priority == 1, DSColors.Accent, { priority = 1 }, Modifier.weight(1f))
+                    TogglePill("Med", priority == 2, DSColors.Amber, { priority = 2 }, Modifier.weight(1f))
+                    TogglePill("High", priority == 3, DSColors.Red, { priority = 3 }, Modifier.weight(1f))
+                }
+                OutlinedTextField(
+                    value = listName,
+                    onValueChange = { listName = it },
+                    label = { Text("List / tag (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
                 OutlinedTextField(
                     value = notes,
                     onValueChange = { notes = it },
@@ -818,7 +1006,9 @@ private fun TaskEditorDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onSave(title, section, recurring, notes) },
+                onClick = {
+                    onSave(title, section, repeatRule, repeatDays.sorted(), listName, priority, notes)
+                },
                 enabled = title.isNotBlank(),
             ) {
                 Text("Save")
@@ -827,20 +1017,126 @@ private fun TaskEditorDialog(
         dismissButton = {
             Row {
                 if (onDelete != null) {
-                    TextButton(onClick = onDelete) {
-                        Text("Delete", color = DSColors.Red)
-                    }
+                    TextButton(onClick = onDelete) { Text("Delete", color = DSColors.Red) }
                 }
-                TextButton(onClick = onDismiss) {
-                    Text("Cancel", color = DSColors.Muted)
-                }
+                TextButton(onClick = onDismiss) { Text("Cancel", color = DSColors.Muted) }
             }
         },
     )
 }
 
 @Composable
-private fun SectionTogglePill(
+private fun CounterEditorDialog(
+    existing: CounterItem?,
+    onDismiss: () -> Unit,
+    onSave: (name: String, unit: String, target: Int, direction: String, quickAdds: List<Int>, pinned: Boolean) -> Unit,
+    onDelete: (() -> Unit)?,
+) {
+    var name by remember { mutableStateOf(existing?.name ?: "") }
+    var unit by remember { mutableStateOf(existing?.unit ?: "") }
+    var targetText by remember { mutableStateOf((existing?.target ?: 0).toString()) }
+    var direction by remember { mutableStateOf(existing?.direction ?: "min") }
+    var quickText by remember {
+        mutableStateOf((existing?.quickAdds ?: listOf(1, 5, 10)).joinToString(", "))
+    }
+    var pinned by remember { mutableStateOf(existing?.pinned ?: true) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = DSColors.Card,
+        title = { Text(if (existing == null) "New counter" else "Edit counter", color = DSColors.Text) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Name") },
+                    placeholder = { Text("e.g. Calories, Water, Protein") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = unit,
+                        onValueChange = { unit = it },
+                        label = { Text("Unit") },
+                        placeholder = { Text("kcal / ml / g") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = targetText,
+                        onValueChange = { targetText = it },
+                        label = { Text("Target (0=none)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Text("Target mode", color = DSColors.Muted, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TogglePill(
+                        label = "Reach goal (min)",
+                        selected = direction == "min",
+                        accent = DSColors.Green,
+                        onClick = { direction = "min" },
+                        modifier = Modifier.weight(1f),
+                    )
+                    TogglePill(
+                        label = "Stay under (max)",
+                        selected = direction == "max",
+                        accent = DSColors.Amber,
+                        onClick = { direction = "max" },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                OutlinedTextField(
+                    value = quickText,
+                    onValueChange = { quickText = it },
+                    label = { Text("Quick-add buttons") },
+                    placeholder = { Text("100, 200, 350, 500") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Show on home-screen widget", color = DSColors.Text, fontSize = 14.sp)
+                    }
+                    Switch(checked = pinned, onCheckedChange = { pinned = it })
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val target = targetText.trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
+                    val quick = quickText.split(",")
+                        .mapNotNull { it.trim().toIntOrNull() }
+                        .filter { it != 0 }
+                        .ifEmpty { listOf(1, 5, 10) }
+                    onSave(name, unit, target, direction, quick, pinned)
+                },
+                enabled = name.isNotBlank(),
+            ) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            Row {
+                if (onDelete != null) {
+                    TextButton(onClick = onDelete) { Text("Delete", color = DSColors.Red) }
+                }
+                TextButton(onClick = onDismiss) { Text("Cancel", color = DSColors.Muted) }
+            }
+        },
+    )
+}
+
+@Composable
+private fun TogglePill(
     label: String,
     selected: Boolean,
     accent: Color,
@@ -854,38 +1150,41 @@ private fun SectionTogglePill(
         modifier = modifier.clickable(onClick = onClick),
     ) {
         Box(
-            modifier = Modifier.padding(vertical = 9.dp),
+            modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 label,
                 color = if (selected) accent else DSColors.Muted,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                fontSize = 13.sp,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
 }
 
 @Composable
-private fun AddCalorieDialog(
+private fun LogCounterDialog(
+    counter: CounterItem,
     onDismiss: () -> Unit,
-    onAdd: (kcal: Int, label: String) -> Unit,
+    onLog: (amount: Int, label: String) -> Unit,
 ) {
-    var kcalText by remember { mutableStateOf("") }
+    var amountText by remember { mutableStateOf("") }
     var label by remember { mutableStateOf("") }
-    val kcal = kcalText.trim().toIntOrNull()
+    val amount = amountText.trim().toIntOrNull()
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = DSColors.Card,
-        title = { Text("Log calories", color = DSColors.Text) },
+        title = { Text("Log ${counter.name}", color = DSColors.Text) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
-                    value = kcalText,
-                    onValueChange = { kcalText = it },
-                    label = { Text("Calories (kcal)") },
+                    value = amountText,
+                    onValueChange = { amountText = it },
+                    label = { Text("Amount${if (counter.unit.isNotBlank()) " (${counter.unit})" else ""}") },
                     placeholder = { Text("e.g. 350 or -100") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
@@ -894,7 +1193,7 @@ private fun AddCalorieDialog(
                 OutlinedTextField(
                     value = label,
                     onValueChange = { label = it },
-                    label = { Text("Food / note (optional)") },
+                    label = { Text("Label / note (optional)") },
                     placeholder = { Text("e.g. Late yogurt") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
@@ -903,16 +1202,14 @@ private fun AddCalorieDialog(
         },
         confirmButton = {
             Button(
-                onClick = { if (kcal != null && kcal != 0) onAdd(kcal, label) },
-                enabled = kcal != null && kcal != 0,
+                onClick = { if (amount != null && amount != 0) onLog(amount, label) },
+                enabled = amount != null && amount != 0,
             ) {
                 Text("Log")
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel", color = DSColors.Muted)
-            }
+            TextButton(onClick = onDismiss) { Text("Cancel", color = DSColors.Muted) }
         },
     )
 }
@@ -927,14 +1224,9 @@ private fun SettingsScreen(
     var urlInput by remember(vm.serverUrl) { mutableStateOf(vm.serverUrl) }
     var tokenInput by remember(vm.apiToken) { mutableStateOf(vm.apiToken) }
     var pasteJson by remember { mutableStateOf("") }
-    var parseErr by remember { mutableStateOf<String?>(null) }
 
     var dayStartHour by remember(currentSettings) { mutableIntStateOf(currentSettings?.dayStartHour ?: 6) }
     var tzInput by remember(currentSettings) { mutableStateOf(currentSettings?.timezone ?: ZoneId.systemDefault().id) }
-    var calTargetText by remember(currentSettings) { mutableStateOf((currentSettings?.calorieTarget ?: 2000).toString()) }
-    var quickCalText by remember(currentSettings) {
-        mutableStateOf((currentSettings?.quickCalories ?: listOf(100, 200, 350, 500)).joinToString(", "))
-    }
 
     Scaffold(containerColor = DSColors.Bg) { padding ->
         Column(
@@ -963,24 +1255,17 @@ private fun SettingsScreen(
             }
 
             vm.toastMessage?.let { msg ->
-                Surface(
-                    color = DSColors.Green.copy(alpha = 0.14f),
-                    shape = RoundedCornerShape(10.dp),
-                ) {
+                Surface(color = DSColors.Green.copy(alpha = 0.14f), shape = RoundedCornerShape(10.dp)) {
                     Text(msg, color = DSColors.Green, fontSize = 13.sp, modifier = Modifier.padding(12.dp))
                 }
             }
 
             vm.errorMessage?.let { err ->
-                Surface(
-                    color = DSColors.Red.copy(alpha = 0.14f),
-                    shape = RoundedCornerShape(10.dp),
-                ) {
+                Surface(color = DSColors.Red.copy(alpha = 0.14f), shape = RoundedCornerShape(10.dp)) {
                     Text(err, color = DSColors.Red, fontSize = 13.sp, modifier = Modifier.padding(12.dp))
                 }
             }
 
-            // Server Connection Card
             Card(
                 colors = CardDefaults.cardColors(containerColor = DSColors.Card),
                 shape = RoundedCornerShape(16.dp),
@@ -992,7 +1277,6 @@ private fun SettingsScreen(
                         value = pasteJson,
                         onValueChange = { raw ->
                             pasteJson = raw
-                            parseErr = null
                             runCatching {
                                 val j = JSONObject(raw.trim())
                                 val u = j.optString("url", "")
@@ -1023,13 +1307,10 @@ private fun SettingsScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    parseErr?.let { Text(it, color = DSColors.Red, fontSize = 12.sp) }
                     Button(
                         onClick = {
                             vm.clearToast()
-                            vm.saveConnection(urlInput, tokenInput) {
-                                onClose()
-                            }
+                            vm.saveConnection(urlInput, tokenInput) { onClose() }
                         },
                         enabled = urlInput.isNotBlank() && tokenInput.isNotBlank() && !vm.isLoading,
                         modifier = Modifier.fillMaxWidth(),
@@ -1039,7 +1320,6 @@ private fun SettingsScreen(
                 }
             }
 
-            // Day Cycle & Calories Settings Card (once connected)
             if (vm.isConfigured) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = DSColors.Card),
@@ -1047,7 +1327,7 @@ private fun SettingsScreen(
                     border = BorderStroke(1.dp, DSColors.Border),
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("Day cycle & calories", color = DSColors.Text, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Text("Day cycle", color = DSColors.Text, fontWeight = FontWeight.Bold, fontSize = 16.sp)
 
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                             Column(modifier = Modifier.weight(1f)) {
@@ -1060,7 +1340,7 @@ private fun SettingsScreen(
                             }
                             SmallChipButton("−") { dayStartHour = (dayStartHour - 1).coerceIn(0, 12) }
                             Text(
-                                String.format("%02d:00", dayStartHour),
+                                String.format(Locale.US, "%02d:00", dayStartHour),
                                 color = DSColors.Sleep,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 16.sp,
@@ -1082,41 +1362,16 @@ private fun SettingsScreen(
                             }
                         }
 
-                        OutlinedTextField(
-                            value = calTargetText,
-                            onValueChange = { calTargetText = it },
-                            label = { Text("Daily calorie target (kcal)") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-
-                        OutlinedTextField(
-                            value = quickCalText,
-                            onValueChange = { quickCalText = it },
-                            label = { Text("Quick-add presets (comma-separated)") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-
                         Button(
-                            onClick = {
-                                val target = calTargetText.trim().toIntOrNull() ?: 2000
-                                val presets = quickCalText.split(",")
-                                    .mapNotNull { it.trim().toIntOrNull() }
-                                    .filter { it in 1..10000 }
-                                    .ifEmpty { listOf(100, 200, 350, 500) }
-                                vm.updateServerSettings(dayStartHour, tzInput.trim(), target, presets)
-                            },
+                            onClick = { vm.updateServerSettings(dayStartHour, tzInput.trim()) },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("Save Day & Calorie Settings")
+                            Text("Save Day Cycle Settings")
                         }
                     }
                 }
             }
 
-            // App Updates Card (GitHub Releases)
             Card(
                 colors = CardDefaults.cardColors(containerColor = DSColors.Card),
                 shape = RoundedCornerShape(16.dp),

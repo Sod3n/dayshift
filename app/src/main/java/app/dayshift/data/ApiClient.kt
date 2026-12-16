@@ -56,19 +56,30 @@ class ApiClient(
     fun getToday(date: String? = null): DaySnapshot =
         DayShiftJson.parseDaySnapshot(getTodayRaw(date))
 
+    // Tasks
     fun createTask(
         title: String,
         section: String,
-        isRecurring: Boolean,
+        repeatRule: String,
+        repeatDays: List<Int> = emptyList(),
+        listName: String = "",
+        priority: Int = 0,
         notes: String = "",
         dueDate: String? = null,
     ): TaskItem {
         val body = JSONObject().apply {
             put("title", title)
             put("section", section)
-            put("is_recurring", isRecurring)
+            put("repeat_rule", repeatRule)
+            if (repeatRule == "weekly") {
+                val arr = JSONArray()
+                repeatDays.forEach { arr.put(it) }
+                put("repeat_days", arr)
+            }
+            put("list_name", listName)
+            put("priority", priority)
             put("notes", notes)
-            if (!dueDate.isNullOrBlank() && !isRecurring) put("due_date", dueDate)
+            if (!dueDate.isNullOrBlank() && repeatRule == "none") put("due_date", dueDate)
         }
         return DayShiftJson.parseTask(JSONObject(request("POST", "/api/tasks", body)))
     }
@@ -77,13 +88,21 @@ class ApiClient(
         id: String,
         title: String,
         section: String,
-        isRecurring: Boolean,
+        repeatRule: String,
+        repeatDays: List<Int>,
+        listName: String,
+        priority: Int,
         notes: String,
     ): TaskItem {
         val body = JSONObject().apply {
             put("title", title)
             put("section", section)
-            put("is_recurring", isRecurring)
+            put("repeat_rule", repeatRule)
+            val arr = JSONArray()
+            repeatDays.forEach { arr.put(it) }
+            put("repeat_days", arr)
+            put("list_name", listName)
+            put("priority", priority)
             put("notes", notes)
         }
         return DayShiftJson.parseTask(JSONObject(request("PATCH", "/api/tasks/$id", body)))
@@ -101,36 +120,73 @@ class ApiClient(
         request("DELETE", "/api/tasks/$id")
     }
 
-    fun addCalorie(kcal: Int, label: String = "", date: String? = null): CalorieSummary {
+    // General Numeric Counters
+    fun createCounter(
+        name: String,
+        unit: String,
+        target: Int,
+        direction: String,
+        quickAdds: List<Int>,
+        pinned: Boolean,
+    ): CounterItem {
         val body = JSONObject().apply {
-            put("kcal", kcal)
+            put("name", name)
+            put("unit", unit)
+            put("target", target)
+            put("direction", direction)
+            val arr = JSONArray()
+            quickAdds.forEach { arr.put(it) }
+            put("quick_adds", arr)
+            put("pinned", pinned)
+        }
+        return DayShiftJson.parseCounter(JSONObject(request("POST", "/api/counters", body)))
+    }
+
+    fun updateCounter(
+        id: String,
+        name: String,
+        unit: String,
+        target: Int,
+        direction: String,
+        quickAdds: List<Int>,
+        pinned: Boolean,
+    ): CounterItem {
+        val body = JSONObject().apply {
+            put("name", name)
+            put("unit", unit)
+            put("target", target)
+            put("direction", direction)
+            val arr = JSONArray()
+            quickAdds.forEach { arr.put(it) }
+            put("quick_adds", arr)
+            put("pinned", pinned)
+        }
+        return DayShiftJson.parseCounter(JSONObject(request("PATCH", "/api/counters/$id", body)))
+    }
+
+    fun deleteCounter(id: String) {
+        request("DELETE", "/api/counters/$id")
+    }
+
+    fun addCounterEntry(counterId: String, amount: Int, label: String = "", date: String? = null): CounterItem {
+        val body = JSONObject().apply {
+            put("amount", amount)
             if (label.isNotBlank()) put("label", label)
             if (!date.isNullOrBlank()) put("date", date)
         }
-        val resp = JSONObject(request("POST", "/api/calories", body))
-        return DayShiftJson.parseCalories(resp.getJSONObject("calories"))
+        val resp = JSONObject(request("POST", "/api/counters/$counterId/entries", body))
+        return DayShiftJson.parseCounter(resp.getJSONObject("counter"))
     }
 
-    fun deleteCalorie(id: String): CalorieSummary {
-        val resp = JSONObject(request("DELETE", "/api/calories/$id"))
-        return DayShiftJson.parseCalories(resp.getJSONObject("calories"))
+    fun deleteCounterEntry(entryId: String): CounterItem {
+        val resp = JSONObject(request("DELETE", "/api/counter-entries/$entryId"))
+        return DayShiftJson.parseCounter(resp.getJSONObject("counter"))
     }
 
-    fun updateSettings(
-        dayStartHour: Int? = null,
-        timezone: String? = null,
-        calorieTarget: Int? = null,
-        quickCalories: List<Int>? = null,
-    ): AppSettings {
+    fun updateSettings(dayStartHour: Int? = null, timezone: String? = null): AppSettings {
         val body = JSONObject().apply {
             if (dayStartHour != null) put("day_start_hour", dayStartHour)
             if (!timezone.isNullOrBlank()) put("timezone", timezone)
-            if (calorieTarget != null) put("calorie_target", calorieTarget)
-            if (!quickCalories.isNullOrEmpty()) {
-                val arr = JSONArray()
-                quickCalories.forEach { arr.put(it) }
-                put("quick_calories", arr)
-            }
         }
         return DayShiftJson.parseSettings(JSONObject(request("PATCH", "/api/settings", body)))
     }

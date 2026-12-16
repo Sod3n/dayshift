@@ -56,17 +56,19 @@ class DayShiftWidgetProvider : AppWidgetProvider() {
                     }
                 }
             }
-            ACTION_QUICK_CAL -> {
-                val kcal = intent.getIntExtra(EXTRA_KCAL, 200)
+            ACTION_QUICK_COUNTER -> {
+                val counterId = intent.getStringExtra(EXTRA_COUNTER_ID) ?: return
+                val amount = intent.getIntExtra(EXTRA_AMOUNT, 0)
+                if (amount == 0) return
                 val store = LocalStore(context)
-                store.optimisticallyAddCalorie(kcal)
+                store.optimisticallyAddCounterEntry(counterId, amount)
                 refreshWidgets(context)
                 val pending = goAsync()
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
                         if (store.isConfigured) {
                             val api = ApiClient(store.serverUrl, store.apiToken)
-                            runCatching { api.addCalorie(kcal, "Quick +$kcal") }
+                            runCatching { api.addCounterEntry(counterId, amount, "Quick +$amount") }
                             syncFromServer(context)
                         }
                     } finally {
@@ -89,10 +91,11 @@ class DayShiftWidgetProvider : AppWidgetProvider() {
 
     companion object {
         const val ACTION_TOGGLE_TASK = "app.dayshift.widget.ACTION_TOGGLE_TASK"
-        const val ACTION_QUICK_CAL = "app.dayshift.widget.ACTION_QUICK_CAL"
+        const val ACTION_QUICK_COUNTER = "app.dayshift.widget.ACTION_QUICK_COUNTER"
         const val ACTION_REFRESH = "app.dayshift.widget.ACTION_REFRESH"
         const val EXTRA_TASK_ID = "task_id"
-        const val EXTRA_KCAL = "kcal"
+        const val EXTRA_COUNTER_ID = "counter_id"
+        const val EXTRA_AMOUNT = "amount"
 
         fun refreshWidgets(context: Context) {
             val mgr = AppWidgetManager.getInstance(context)
@@ -149,30 +152,80 @@ class DayShiftWidgetProvider : AppWidgetProvider() {
                     val title = if (snapshot.isLateNight) "$dateLabel · 🌙" else dateLabel
                     rv.setTextViewText(R.id.widget_date, title)
 
-                    val cal = snapshot.calories
-                    val leftText = if (cal.remainingKcal >= 0) "${cal.remainingKcal} left" else "${-cal.remainingKcal} over"
-                    rv.setTextViewText(R.id.widget_cal_text, "${cal.totalKcal} / ${cal.targetKcal} kcal · $leftText")
-                    val pct = if (cal.targetKcal > 0) ((cal.totalKcal * 100) / cal.targetKcal).coerceIn(0, 100) else 0
-                    rv.setProgressBar(R.id.widget_cal_progress, 100, pct, false)
+                    val pinned = snapshot.pinnedCounters
+                    val primary = pinned.firstOrNull()
+                    if (primary != null) {
+                        rv.setViewVisibility(R.id.widget_counter_row, View.VISIBLE)
+                        val summaryText = if (primary.hasTarget) {
+                            "${primary.name}: ${primary.total}/${primary.target}${primary.unitSuffix} · ${primary.statusLabel()}"
+                        } else {
+                            "${primary.name}: ${primary.total}${primary.unitSuffix}"
+                        }
+                        rv.setTextViewText(R.id.widget_counter_text, summaryText)
 
-                    val quickKcal = snapshot.settings.quickCalories.getOrElse(1) {
-                        snapshot.settings.quickCalories.firstOrNull() ?: 200
-                    }
-                    rv.setTextViewText(R.id.widget_btn_quick_cal, "+$quickKcal")
+                        if (primary.hasTarget) {
+                            rv.setViewVisibility(R.id.widget_counter_progress, View.VISIBLE)
+                            rv.setProgressBar(
+                                R.id.widget_counter_progress,
+                                100,
+                                (primary.progressFraction() * 100).toInt(),
+                                false,
+                            )
+                        } else {
+                            rv.setViewVisibility(R.id.widget_counter_progress, View.GONE)
+                        }
 
-                    val quickCalIntent = Intent(context, DayShiftWidgetProvider::class.java).apply {
-                        action = ACTION_QUICK_CAL
-                        putExtra(EXTRA_KCAL, quickKcal)
+                        val quickAmt = primary.quickAdds.firstOrNull() ?: 1
+                        rv.setTextViewText(
+                            R.id.widget_btn_quick_counter,
+                            if (quickAmt > 0) "+$quickAmt" else "$quickAmt",
+                        )
+                        val quickIntent = Intent(context, DayShiftWidgetProvider::class.java).apply {
+                            action = ACTION_QUICK_COUNTER
+                            putExtra(EXTRA_COUNTER_ID, primary.id)
+                            putExtra(EXTRA_AMOUNT, quickAmt)
+                        }
+                        rv.setOnClickPendingIntent(
+                            R.id.widget_btn_quick_counter,
+                            PendingIntent.getBroadcast(
+                                context,
+                                appWidgetId * 10 + 1,
+                                quickIntent,
+                                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                            ),
+                        )
+
+                        val logIntent = Intent(context, MainActivity::class.java).apply {
+                            action = MainActivity.ACTION_LOG_COUNTER
+                            putExtra(MainActivity.EXTRA_COUNTER_ID, primary.id)
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        }
+                        rv.setOnClickPendingIntent(
+                            R.id.widget_btn_log_counter,
+                            PendingIntent.getActivity(
+                                context,
+                                appWidgetId * 10 + 4,
+                                logIntent,
+                                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                            ),
+                        )
+
+                        val extras = pinned.drop(1)
+                        if (extras.isNotEmpty()) {
+                            val extraLine = extras.joinToString("  ·  ") { c ->
+                                if (c.hasTarget) "${c.name} ${c.total}/${c.target}${c.unitSuffix}"
+                                else "${c.name} ${c.total}${c.unitSuffix}"
+                            }
+                            rv.setTextViewText(R.id.widget_extra_counters, extraLine)
+                            rv.setViewVisibility(R.id.widget_extra_counters, View.VISIBLE)
+                        } else {
+                            rv.setViewVisibility(R.id.widget_extra_counters, View.GONE)
+                        }
+                    } else {
+                        rv.setViewVisibility(R.id.widget_counter_row, View.GONE)
+                        rv.setViewVisibility(R.id.widget_counter_progress, View.GONE)
+                        rv.setViewVisibility(R.id.widget_extra_counters, View.GONE)
                     }
-                    rv.setOnClickPendingIntent(
-                        R.id.widget_btn_quick_cal,
-                        PendingIntent.getBroadcast(
-                            context,
-                            appWidgetId * 10 + 1,
-                            quickCalIntent,
-                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                        ),
-                    )
 
                     val hasTasks = snapshot.tasks.isNotEmpty()
                     rv.setViewVisibility(R.id.widget_task_list, if (hasTasks) View.VISIBLE else View.GONE)
@@ -182,8 +235,9 @@ class DayShiftWidgetProvider : AppWidgetProvider() {
                     }
                 } else {
                     rv.setTextViewText(R.id.widget_date, "DayShift")
-                    rv.setTextViewText(R.id.widget_cal_text, "Not connected")
-                    rv.setProgressBar(R.id.widget_cal_progress, 100, 0, false)
+                    rv.setViewVisibility(R.id.widget_counter_row, View.GONE)
+                    rv.setViewVisibility(R.id.widget_counter_progress, View.GONE)
+                    rv.setViewVisibility(R.id.widget_extra_counters, View.GONE)
                     rv.setViewVisibility(R.id.widget_task_list, View.GONE)
                     rv.setViewVisibility(R.id.widget_empty, View.VISIBLE)
                     rv.setTextViewText(R.id.widget_empty, "Tap to configure server & API token")
@@ -213,21 +267,6 @@ class DayShiftWidgetProvider : AppWidgetProvider() {
                         context,
                         appWidgetId * 10 + 3,
                         addTaskIntent,
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                    ),
-                )
-
-                // + kcal opens MainActivity directly into Add Calorie dialog
-                val addCalIntent = Intent(context, MainActivity::class.java).apply {
-                    action = MainActivity.ACTION_ADD_CALORIE
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                }
-                rv.setOnClickPendingIntent(
-                    R.id.widget_btn_add_cal,
-                    PendingIntent.getActivity(
-                        context,
-                        appWidgetId * 10 + 4,
-                        addCalIntent,
                         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                     ),
                 )

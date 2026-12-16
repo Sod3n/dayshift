@@ -1,11 +1,13 @@
 # DayShift
 
-Personal Android tasks, before-sleep checklist, and calorie counter with a customizable day rollover (default **6:00 AM** local time) instead of midnight.
+Personal Android tasks, before-sleep checklist, and general daily numeric counters with a customizable day rollover (default **6:00 AM** local time) instead of midnight.
 
-- **No midnight cutoff:** At 2:30 AM it is still your current day—before-sleep tasks stay active and late-night snacks count toward the right day until 6:00 AM.
-- **Interactive Android home-screen widget:** Scrollable checklist with 1-tap check-off, calorie bar, quick-add kcal button, and automatic rollover refresh at your day-start hour.
+- **No midnight cutoff:** At 2:30 AM it is still your current day—before-sleep tasks stay active and late-night counter entries (calories, water, protein, etc.) log to the right day until 6:00 AM.
+- **General numeric counters:** Create any daily counter with custom unit, target, direction (`min` goal or `max` limit), quick-add buttons, entry log, and home-screen widget pinning.
+- **Flexible tasks:** `🌙 Before sleep` and `Tasks & Daily` sections, one-off / daily / weekly-by-weekday recurrence, lists/tags, and priority levels.
+- **Interactive Android home-screen widget:** Scrollable checklist with 1-tap check-off, pinned counter progress bar + quick-add button, secondary pinned counters summary, and automatic refresh at your rollover hour.
 - **In-app GitHub Releases auto-updater:** Pull new versions right inside the app with signature verification.
-- **Clean REST API + CLI:** Zero-dependency Python + SQLite backend (`server/app.py`) so both the Android app and AI agents/scripts can read and edit tasks and calories.
+- **Clean REST API + CLI:** Zero-dependency Python + SQLite backend (`server/app.py`) so both the Android app and AI agents/scripts can read and edit tasks and counters.
 
 ## Install (Android)
 
@@ -34,12 +36,9 @@ SSH_HOST=your-vps DOMAIN=your-host.example ./server/deploy/deploy.sh
 
 All `/api/*` endpoints require `Authorization: Bearer <DAYSHIFT_TOKEN>`:
 
-- `GET /api/today[?date=YYYY-MM-DD]` — full logical day snapshot (tasks, calories, settings, next reset time)
-- `POST /api/tasks` — create task (`title`, `section`: `general|before_sleep`, `is_recurring`, `notes`, `due_date`)
-- `PATCH /api/tasks/{id}` — edit task
-- `POST /api/tasks/{id}/toggle` — toggle/set completion for the logical day
-- `DELETE /api/tasks/{id}` — delete task
-- `POST /api/calories` — log calories (`kcal`, `label`, optional `date`)
-- `DELETE /api/calories/{id}` — remove calorie entry
-- `GET/PATCH /api/settings` — `day_start_hour` (0..12), `timezone`, `calorie_target`, `quick_calories`
+- `GET /api/today[?date=YYYY-MM-DD]` — full logical day snapshot (tasks, counters, settings, next reset time)
+- `GET/POST /api/tasks`, `PATCH/DELETE /api/tasks/{id}`, `POST /api/tasks/{id}/toggle`
+- `GET/POST /api/counters`, `GET/PATCH/DELETE /api/counters/{id}`
+- `POST /api/counters/{id}/entries`, `PATCH/DELETE /api/counter-entries/{entry_id}`
+- `GET/PATCH /api/settings` — `day_start_hour` (0..12), `timezone`
 - `GET /api/summary?days=7` — multi-day totals

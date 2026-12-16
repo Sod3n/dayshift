@@ -124,10 +124,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         refresh(null)
     }
 
+    // Tasks
     fun toggleTask(task: TaskItem) {
         val snap = snapshot ?: return
         val newCompleted = !task.completed
-        // Optimistic update
         val optimistic = snap.copy(
             tasks = snap.tasks.map { if (it.id == task.id) it.copy(completed = newCompleted) else it }
         )
@@ -138,9 +138,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
-                runCatching {
-                    api().toggleTask(task.id, date = snap.logicalDate, completed = newCompleted)
-                }
+                runCatching { api().toggleTask(task.id, date = snap.logicalDate, completed = newCompleted) }
             }
             res.onSuccess {
                 refresh(selectedDate)
@@ -151,69 +149,142 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun createTask(title: String, section: String, isRecurring: Boolean, notes: String) {
+    fun createTask(
+        title: String,
+        section: String,
+        repeatRule: String,
+        repeatDays: List<Int>,
+        listName: String,
+        priority: Int,
+        notes: String,
+    ) {
         if (title.isBlank()) return
-        val due = if (!isRecurring && selectedDate != null) selectedDate else null
+        val due = if (repeatRule == "none" && selectedDate != null) selectedDate else null
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
                 runCatching {
                     api().createTask(
                         title = title.trim(),
                         section = section,
-                        isRecurring = isRecurring,
+                        repeatRule = repeatRule,
+                        repeatDays = repeatDays,
+                        listName = listName.trim(),
+                        priority = priority,
                         notes = notes.trim(),
                         dueDate = due,
                     )
                 }
             }
-            res.onSuccess {
-                refresh(selectedDate)
-            }.onFailure { err ->
-                errorMessage = err.message ?: "Failed to create task"
-            }
+            res.onSuccess { refresh(selectedDate) }
+                .onFailure { err -> errorMessage = err.message ?: "Failed to create task" }
         }
     }
 
-    fun updateTask(id: String, title: String, section: String, isRecurring: Boolean, notes: String) {
+    fun updateTask(
+        id: String,
+        title: String,
+        section: String,
+        repeatRule: String,
+        repeatDays: List<Int>,
+        listName: String,
+        priority: Int,
+        notes: String,
+    ) {
         if (title.isBlank()) return
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
                 runCatching {
-                    api().updateTask(id, title.trim(), section, isRecurring, notes.trim())
+                    api().updateTask(
+                        id = id,
+                        title = title.trim(),
+                        section = section,
+                        repeatRule = repeatRule,
+                        repeatDays = repeatDays,
+                        listName = listName.trim(),
+                        priority = priority,
+                        notes = notes.trim(),
+                    )
                 }
             }
-            res.onSuccess {
-                refresh(selectedDate)
-            }.onFailure { err ->
-                errorMessage = err.message ?: "Failed to edit task"
-            }
+            res.onSuccess { refresh(selectedDate) }
+                .onFailure { err -> errorMessage = err.message ?: "Failed to edit task" }
         }
     }
 
     fun deleteTask(id: String) {
         viewModelScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                runCatching { api().deleteTask(id) }
-            }
-            res.onSuccess {
-                refresh(selectedDate)
-            }.onFailure { err ->
-                errorMessage = err.message ?: "Failed to delete task"
-            }
+            val res = withContext(Dispatchers.IO) { runCatching { api().deleteTask(id) } }
+            res.onSuccess { refresh(selectedDate) }
+                .onFailure { err -> errorMessage = err.message ?: "Failed to delete task" }
         }
     }
 
-    fun addCalorie(kcal: Int, label: String = "") {
-        if (kcal == 0) return
+    // General Numeric Counters
+    fun createCounter(
+        name: String,
+        unit: String,
+        target: Int,
+        direction: String,
+        quickAdds: List<Int>,
+        pinned: Boolean,
+    ) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    api().createCounter(name.trim(), unit.trim(), target, direction, quickAdds, pinned)
+                }
+            }
+            res.onSuccess { refresh(selectedDate) }
+                .onFailure { err -> errorMessage = err.message ?: "Failed to create counter" }
+        }
+    }
+
+    fun updateCounter(
+        id: String,
+        name: String,
+        unit: String,
+        target: Int,
+        direction: String,
+        quickAdds: List<Int>,
+        pinned: Boolean,
+    ) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    api().updateCounter(id, name.trim(), unit.trim(), target, direction, quickAdds, pinned)
+                }
+            }
+            res.onSuccess { refresh(selectedDate) }
+                .onFailure { err -> errorMessage = err.message ?: "Failed to update counter" }
+        }
+    }
+
+    fun deleteCounter(id: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { runCatching { api().deleteCounter(id) } }
+            res.onSuccess { refresh(selectedDate) }
+                .onFailure { err -> errorMessage = err.message ?: "Failed to delete counter" }
+        }
+    }
+
+    fun addCounterEntry(counterId: String, amount: Int, label: String = "") {
+        if (amount == 0) return
         val targetDate = selectedDate ?: snapshot?.logicalDate
         snapshot?.let { snap ->
-            val newTotal = snap.calories.totalKcal + kcal
-            val optimistic = snap.copy(
-                calories = snap.calories.copy(
-                    totalKcal = newTotal,
-                    remainingKcal = snap.calories.targetKcal - newTotal,
-                )
-            )
+            val updatedCounters = snap.counters.map { c ->
+                if (c.id == counterId) {
+                    val newTotal = c.total + amount
+                    c.copy(
+                        total = newTotal,
+                        remaining = if (c.target > 0) c.target - newTotal else 0,
+                    )
+                } else {
+                    c
+                }
+            }
+            val optimistic = snap.copy(counters = updatedCounters)
             snapshot = optimistic
             if (optimistic.isToday) {
                 store.saveTodaySnapshot(optimistic)
@@ -222,46 +293,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
-                runCatching { api().addCalorie(kcal, label.trim(), date = targetDate) }
+                runCatching { api().addCounterEntry(counterId, amount, label.trim(), date = targetDate) }
             }
-            res.onSuccess {
-                refresh(selectedDate)
-            }.onFailure { err ->
-                errorMessage = err.message ?: "Failed to log calories"
-                refresh(selectedDate)
-            }
-        }
-    }
-
-    fun deleteCalorie(entryId: String) {
-        viewModelScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                runCatching { api().deleteCalorie(entryId) }
-            }
-            res.onSuccess {
-                refresh(selectedDate)
-            }.onFailure { err ->
-                errorMessage = err.message ?: "Failed to delete entry"
-            }
-        }
-    }
-
-    fun updateServerSettings(
-        dayStartHour: Int,
-        timezone: String,
-        calorieTarget: Int,
-        quickCalories: List<Int>,
-    ) {
-        viewModelScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                runCatching {
-                    api().updateSettings(
-                        dayStartHour = dayStartHour,
-                        timezone = timezone,
-                        calorieTarget = calorieTarget,
-                        quickCalories = quickCalories,
-                    )
+            res.onSuccess { refresh(selectedDate) }
+                .onFailure { err ->
+                    errorMessage = err.message ?: "Failed to log entry"
+                    refresh(selectedDate)
                 }
+        }
+    }
+
+    fun deleteCounterEntry(entryId: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { runCatching { api().deleteCounterEntry(entryId) } }
+            res.onSuccess { refresh(selectedDate) }
+                .onFailure { err -> errorMessage = err.message ?: "Failed to delete entry" }
+        }
+    }
+
+    fun updateServerSettings(dayStartHour: Int, timezone: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { api().updateSettings(dayStartHour = dayStartHour, timezone = timezone) }
             }
             res.onSuccess {
                 toastMessage = "Settings saved"

@@ -11,8 +11,6 @@ import java.util.Locale
 data class AppSettings(
     val dayStartHour: Int = 6,
     val timezone: String = ZoneId.systemDefault().id,
-    val calorieTarget: Int = 2000,
-    val quickCalories: List<Int> = listOf(100, 200, 350, 500),
 )
 
 data class TaskItem(
@@ -20,6 +18,10 @@ data class TaskItem(
     val title: String,
     val section: String, // "general" or "before_sleep"
     val isRecurring: Boolean,
+    val repeatRule: String = if (isRecurring) "daily" else "none", // "none", "daily", "weekly"
+    val repeatDays: List<Int> = emptyList(), // ISO 1=Mon..7=Sun
+    val listName: String = "",
+    val priority: Int = 0, // 0..3
     val notes: String = "",
     val dueDate: String? = null,
     val sortOrder: Int = 0,
@@ -30,21 +32,45 @@ data class TaskItem(
     val isBeforeSleep: Boolean get() = section == "before_sleep"
 }
 
-data class CalorieEntry(
+data class CounterEntry(
     val id: String,
+    val counterId: String,
     val logicalDate: String,
-    val kcal: Int,
+    val amount: Int,
     val label: String,
     val loggedAt: String,
 )
 
-data class CalorieSummary(
-    val logicalDate: String,
-    val totalKcal: Int,
-    val targetKcal: Int,
-    val remainingKcal: Int,
-    val entries: List<CalorieEntry>,
-)
+data class CounterItem(
+    val id: String,
+    val name: String,
+    val unit: String = "",
+    val target: Int = 0,
+    val direction: String = "min", // "min" (reach goal) or "max" (stay under limit)
+    val quickAdds: List<Int> = listOf(1, 5, 10),
+    val pinned: Boolean = true,
+    val sortOrder: Int = 0,
+    val logicalDate: String = "",
+    val total: Int = 0,
+    val remaining: Int = 0,
+    val entries: List<CounterEntry> = emptyList(),
+) {
+    val isMaxLimit: Boolean get() = direction == "max"
+    val hasTarget: Boolean get() = target > 0
+    val unitSuffix: String get() = if (unit.isNotBlank()) " $unit" else ""
+
+    fun progressFraction(): Float =
+        if (target > 0) (total.toFloat() / target).coerceIn(0f, 1f) else 0f
+
+    fun statusLabel(): String {
+        if (target <= 0) return "${entries.size} log${if (entries.size == 1) "" else "s"}"
+        return if (isMaxLimit) {
+            if (remaining >= 0) "$remaining left" else "${-remaining} over"
+        } else {
+            if (remaining > 0) "$remaining to go" else "Goal reached ✓"
+        }
+    }
+}
 
 data class DaySnapshot(
     val logicalDate: String,
@@ -53,60 +79,85 @@ data class DaySnapshot(
     val isLateNight: Boolean,
     val nextResetAt: String,
     val settings: AppSettings,
+    val counters: List<CounterItem>,
     val tasks: List<TaskItem>,
-    val calories: CalorieSummary,
+    val upcomingCount: Int = 0,
 ) {
     val beforeSleepTasks: List<TaskItem> get() = tasks.filter { it.isBeforeSleep }
     val generalTasks: List<TaskItem> get() = tasks.filter { !it.isBeforeSleep }
+    val pinnedCounters: List<CounterItem> get() = counters.filter { it.pinned }
 }
 
 object DayShiftJson {
-    fun parseSettings(obj: JSONObject): AppSettings {
-        val quickArr = obj.optJSONArray("quick_calories")
-        val quick = mutableListOf<Int>()
-        if (quickArr != null) {
-            for (i in 0 until quickArr.length()) {
-                val v = quickArr.optInt(i, 0)
-                if (v > 0) quick.add(v)
+    fun parseSettings(obj: JSONObject): AppSettings = AppSettings(
+        dayStartHour = obj.optInt("day_start_hour", 6).coerceIn(0, 12),
+        timezone = obj.optString("timezone", "UTC").ifBlank { "UTC" },
+    )
+
+    fun parseTask(obj: JSONObject): TaskItem {
+        val repeatRule = obj.optString("repeat_rule", "").ifBlank {
+            if (obj.optBoolean("is_recurring", false)) "daily" else "none"
+        }
+        val daysArr = obj.optJSONArray("repeat_days")
+        val repeatDays = mutableListOf<Int>()
+        if (daysArr != null) {
+            for (i in 0 until daysArr.length()) {
+                val d = daysArr.optInt(i, 0)
+                if (d in 1..7) repeatDays.add(d)
             }
         }
-        return AppSettings(
-            dayStartHour = obj.optInt("day_start_hour", 6).coerceIn(0, 12),
-            timezone = obj.optString("timezone", "UTC").ifBlank { "UTC" },
-            calorieTarget = obj.optInt("calorie_target", 2000).coerceAtLeast(100),
-            quickCalories = quick.ifEmpty { listOf(100, 200, 350, 500) },
+        return TaskItem(
+            id = obj.getString("id"),
+            title = obj.getString("title"),
+            section = obj.optString("section", "general"),
+            isRecurring = repeatRule != "none",
+            repeatRule = repeatRule,
+            repeatDays = repeatDays,
+            listName = obj.optString("list_name", ""),
+            priority = obj.optInt("priority", 0).coerceIn(0, 3),
+            notes = obj.optString("notes", ""),
+            dueDate = obj.optString("due_date", "").takeIf { it.isNotEmpty() && !obj.isNull("due_date") },
+            sortOrder = obj.optInt("sort_order", 0),
+            completed = obj.optBoolean("completed", false),
+            completedAt = obj.optString("completed_at", "").takeIf { it.isNotEmpty() && !obj.isNull("completed_at") },
+            streak = obj.optInt("streak", 0),
         )
     }
 
-    fun parseTask(obj: JSONObject): TaskItem = TaskItem(
+    fun parseCounterEntry(obj: JSONObject): CounterEntry = CounterEntry(
         id = obj.getString("id"),
-        title = obj.getString("title"),
-        section = obj.optString("section", "general"),
-        isRecurring = obj.optBoolean("is_recurring", false),
-        notes = obj.optString("notes", ""),
-        dueDate = obj.optString("due_date", "").takeIf { it.isNotEmpty() && !obj.isNull("due_date") },
-        sortOrder = obj.optInt("sort_order", 0),
-        completed = obj.optBoolean("completed", false),
-        completedAt = obj.optString("completed_at", "").takeIf { it.isNotEmpty() && !obj.isNull("completed_at") },
-        streak = obj.optInt("streak", 0),
-    )
-
-    fun parseCalorieEntry(obj: JSONObject): CalorieEntry = CalorieEntry(
-        id = obj.getString("id"),
+        counterId = obj.optString("counter_id", ""),
         logicalDate = obj.optString("logical_date", ""),
-        kcal = obj.getInt("kcal"),
+        amount = obj.getInt("amount"),
         label = obj.optString("label", ""),
         loggedAt = obj.optString("logged_at", ""),
     )
 
-    fun parseCalories(obj: JSONObject): CalorieSummary {
+    fun parseCounter(obj: JSONObject): CounterItem {
+        val qaArr = obj.optJSONArray("quick_adds")
+        val quickAdds = mutableListOf<Int>()
+        if (qaArr != null) {
+            for (i in 0 until qaArr.length()) {
+                val v = qaArr.optInt(i, 0)
+                if (v != 0) quickAdds.add(v)
+            }
+        }
         val entriesArr = obj.optJSONArray("entries") ?: JSONArray()
-        val entries = (0 until entriesArr.length()).map { parseCalorieEntry(entriesArr.getJSONObject(it)) }
-        return CalorieSummary(
+        val entries = (0 until entriesArr.length()).map { parseCounterEntry(entriesArr.getJSONObject(it)) }
+        val target = obj.optInt("target", 0).coerceAtLeast(0)
+        val total = obj.optInt("total", 0)
+        return CounterItem(
+            id = obj.getString("id"),
+            name = obj.getString("name"),
+            unit = obj.optString("unit", ""),
+            target = target,
+            direction = obj.optString("direction", "min"),
+            quickAdds = quickAdds.ifEmpty { listOf(1, 5, 10) },
+            pinned = obj.optBoolean("pinned", true),
+            sortOrder = obj.optInt("sort_order", 0),
             logicalDate = obj.optString("logical_date", ""),
-            totalKcal = obj.optInt("total_kcal", 0),
-            targetKcal = obj.optInt("target_kcal", 2000),
-            remainingKcal = obj.optInt("remaining_kcal", 2000),
+            total = total,
+            remaining = obj.optInt("remaining", if (target > 0) target - total else 0),
             entries = entries,
         )
     }
@@ -116,7 +167,8 @@ object DayShiftJson {
         val settings = parseSettings(obj.optJSONObject("settings") ?: JSONObject())
         val tasksArr = obj.optJSONArray("tasks") ?: JSONArray()
         val tasks = (0 until tasksArr.length()).map { parseTask(tasksArr.getJSONObject(it)) }
-        val calories = parseCalories(obj.optJSONObject("calories") ?: JSONObject())
+        val countersArr = obj.optJSONArray("counters") ?: JSONArray()
+        val counters = (0 until countersArr.length()).map { parseCounter(countersArr.getJSONObject(it)) }
         return DaySnapshot(
             logicalDate = obj.getString("logical_date"),
             currentLogicalDate = obj.optString("current_logical_date", obj.getString("logical_date")),
@@ -124,8 +176,9 @@ object DayShiftJson {
             isLateNight = obj.optBoolean("is_late_night", false),
             nextResetAt = obj.optString("next_reset_at", ""),
             settings = settings,
+            counters = counters,
             tasks = tasks,
-            calories = calories,
+            upcomingCount = obj.optInt("upcoming_count", 0),
         )
     }
 
@@ -136,15 +189,44 @@ object DayShiftJson {
         root.put("is_today", snapshot.isToday)
         root.put("is_late_night", snapshot.isLateNight)
         root.put("next_reset_at", snapshot.nextResetAt)
+        root.put("upcoming_count", snapshot.upcomingCount)
 
         val settingsObj = JSONObject()
         settingsObj.put("day_start_hour", snapshot.settings.dayStartHour)
         settingsObj.put("timezone", snapshot.settings.timezone)
-        settingsObj.put("calorie_target", snapshot.settings.calorieTarget)
-        val quickArr = JSONArray()
-        snapshot.settings.quickCalories.forEach { quickArr.put(it) }
-        settingsObj.put("quick_calories", quickArr)
         root.put("settings", settingsObj)
+
+        val countersArr = JSONArray()
+        snapshot.counters.forEach { c ->
+            val co = JSONObject()
+            co.put("id", c.id)
+            co.put("name", c.name)
+            co.put("unit", c.unit)
+            co.put("target", c.target)
+            co.put("direction", c.direction)
+            val qa = JSONArray()
+            c.quickAdds.forEach { qa.put(it) }
+            co.put("quick_adds", qa)
+            co.put("pinned", c.pinned)
+            co.put("sort_order", c.sortOrder)
+            co.put("logical_date", c.logicalDate)
+            co.put("total", c.total)
+            co.put("remaining", c.remaining)
+            val eArr = JSONArray()
+            c.entries.forEach { e ->
+                val eo = JSONObject()
+                eo.put("id", e.id)
+                eo.put("counter_id", e.counterId)
+                eo.put("logical_date", e.logicalDate)
+                eo.put("amount", e.amount)
+                eo.put("label", e.label)
+                eo.put("logged_at", e.loggedAt)
+                eArr.put(eo)
+            }
+            co.put("entries", eArr)
+            countersArr.put(co)
+        }
+        root.put("counters", countersArr)
 
         val tasksArr = JSONArray()
         snapshot.tasks.forEach { t ->
@@ -153,6 +235,12 @@ object DayShiftJson {
             o.put("title", t.title)
             o.put("section", t.section)
             o.put("is_recurring", t.isRecurring)
+            o.put("repeat_rule", t.repeatRule)
+            val rArr = JSONArray()
+            t.repeatDays.forEach { rArr.put(it) }
+            o.put("repeat_days", rArr)
+            o.put("list_name", t.listName)
+            o.put("priority", t.priority)
             o.put("notes", t.notes)
             if (t.dueDate != null) o.put("due_date", t.dueDate)
             o.put("sort_order", t.sortOrder)
@@ -162,24 +250,6 @@ object DayShiftJson {
             tasksArr.put(o)
         }
         root.put("tasks", tasksArr)
-
-        val calObj = JSONObject()
-        calObj.put("logical_date", snapshot.calories.logicalDate)
-        calObj.put("total_kcal", snapshot.calories.totalKcal)
-        calObj.put("target_kcal", snapshot.calories.targetKcal)
-        calObj.put("remaining_kcal", snapshot.calories.remainingKcal)
-        val entriesArr = JSONArray()
-        snapshot.calories.entries.forEach { e ->
-            val eo = JSONObject()
-            eo.put("id", e.id)
-            eo.put("logical_date", e.logicalDate)
-            eo.put("kcal", e.kcal)
-            eo.put("label", e.label)
-            eo.put("logged_at", e.loggedAt)
-            entriesArr.put(eo)
-        }
-        calObj.put("entries", entriesArr)
-        root.put("calories", calObj)
         return root.toString()
     }
 

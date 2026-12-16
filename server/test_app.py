@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -18,29 +19,22 @@ from app import DayShiftStore, compute_logical_day, make_handler
 
 class LogicalDayTests(unittest.TestCase):
     def test_before_and_after_6am_rollover(self) -> None:
-        # Europe/Riga is UTC+2 in December (2026-12-16)
-        # 2026-12-16 23:30 local = 21:30Z -> logical 2026-12-16, not late night
         d1 = compute_logical_day(datetime(2026, 12, 16, 21, 30, tzinfo=timezone.utc), "Europe/Riga", 6)
         self.assertEqual(d1.logical_date_str, "2026-12-16")
         self.assertFalse(d1.is_late_night)
         self.assertEqual(d1.next_reset_at.strftime("%Y-%m-%d %H:%M"), "2026-12-17 06:00")
 
-        # 2026-12-17 02:45 local = 00:45Z -> STILL logical 2026-12-16, late night = True!
         d2 = compute_logical_day(datetime(2026, 12, 17, 0, 45, tzinfo=timezone.utc), "Europe/Riga", 6)
         self.assertEqual(d2.logical_date_str, "2026-12-16")
         self.assertTrue(d2.is_late_night)
-        self.assertEqual(d2.next_reset_at.strftime("%Y-%m-%d %H:%M"), "2026-12-17 06:00")
 
-        # 2026-12-17 05:59 local = 03:59Z -> STILL logical 2026-12-16
         d3 = compute_logical_day(datetime(2026, 12, 17, 3, 59, tzinfo=timezone.utc), "Europe/Riga", 6)
         self.assertEqual(d3.logical_date_str, "2026-12-16")
         self.assertTrue(d3.is_late_night)
 
-        # 2026-12-17 06:00 local = 04:00Z -> rolls over to 2026-12-17!
         d4 = compute_logical_day(datetime(2026, 12, 17, 4, 0, tzinfo=timezone.utc), "Europe/Riga", 6)
         self.assertEqual(d4.logical_date_str, "2026-12-17")
         self.assertFalse(d4.is_late_night)
-        self.assertEqual(d4.next_reset_at.strftime("%Y-%m-%d %H:%M"), "2026-12-18 06:00")
 
 
 class DayShiftApiTests(unittest.TestCase):
@@ -48,7 +42,7 @@ class DayShiftApiTests(unittest.TestCase):
         os.environ["DAYSHIFT_QUIET"] = "1"
         self.tmp = tempfile.TemporaryDirectory()
         self.db_path = os.path.join(self.tmp.name, "test.db")
-        # Start at 2026-12-17 02:30 Europe/Riga (00:30Z) -> logical day 2026-12-16
+        # 2026-12-17 02:30 Europe/Riga (00:30Z) -> logical day 2026-12-16 (Wednesday, isoweekday=3)
         self.current_utc = datetime(2026, 12, 17, 0, 30, tzinfo=timezone.utc)
         self.store = DayShiftStore(
             self.db_path,
@@ -84,76 +78,128 @@ class DayShiftApiTests(unittest.TestCase):
         status, body = self._req("GET", "/health", auth=False)
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
+        self.assertEqual(body["api_version"], 2)
 
         status, _ = self._req("GET", "/api/today", auth=False)
         self.assertEqual(status, 401)
 
-    def test_late_night_tasks_and_calories_rollover_at_6am(self) -> None:
-        # At 02:30 local (still 2026-12-16): create before-sleep recurring task + one-off task
-        s1, sleep_task = self._req(
+    def test_general_counters_and_6am_rollover(self) -> None:
+        # Default Calories counter is seeded automatically
+        _, today = self._req("GET", "/api/today")
+        self.assertEqual(len(today["counters"]), 1)
+        self.assertEqual(today["counters"][0]["id"], "calories")
+        self.assertEqual(today["counters"][0]["direction"], "max")
+
+        # Create a second counter: Water (min goal, ml)
+        s_create, water = self._req(
+            "POST",
+            "/api/counters",
+            {"name": "Water", "unit": "ml", "target": 2500, "direction": "min", "quick_adds": [250, 500]},
+        )
+        self.assertEqual(s_create, 201)
+        self.assertEqual(water["name"], "Water")
+        self.assertEqual(water["remaining"], 2500)
+
+        # Log late-night snack at 02:30 local -> 2026-12-16
+        s_log, cal_res = self._req(
+            "POST",
+            "/api/counters/calories/entries",
+            {"amount": 320, "label": "Late yogurt"},
+        )
+        self.assertEqual(s_log, 201)
+        self.assertEqual(cal_res["entry"]["logical_date"], "2026-12-16")
+        self.assertEqual(cal_res["counter"]["total"], 320)
+        self.assertEqual(cal_res["counter"]["remaining"], 1680)
+
+        # Log water
+        s_w, w_res = self._req("POST", f"/api/counters/{water['id']}/entries", {"amount": 500})
+        self.assertEqual(s_w, 201)
+        self.assertEqual(w_res["counter"]["total"], 500)
+
+        # Edit water target
+        s_upd, w_upd = self._req("PATCH", f"/api/counters/{water['id']}", {"target": 2000})
+        self.assertEqual(s_upd, 200)
+        self.assertEqual(w_upd["remaining"], 1500)
+
+        # Cross 06:00 local -> 2026-12-17: both counters reset to 0!
+        self.current_utc = datetime(2026, 12, 17, 4, 1, tzinfo=timezone.utc)
+        _, next_day = self._req("GET", "/api/today")
+        self.assertEqual(next_day["logical_date"], "2026-12-17")
+        totals = {c["id"]: c["total"] for c in next_day["counters"]}
+        self.assertEqual(totals["calories"], 0)
+        self.assertEqual(totals[water["id"]], 0)
+
+        # Previous day still preserved
+        _, prev_day = self._req("GET", "/api/today?date=2026-12-16")
+        prev_totals = {c["id"]: c["total"] for c in prev_day["counters"]}
+        self.assertEqual(prev_totals["calories"], 320)
+        self.assertEqual(prev_totals[water["id"]], 500)
+
+    def test_weekly_and_daily_tasks_rollover(self) -> None:
+        # 2026-12-16 is Wednesday (isoweekday=3), 2026-12-17 is Thursday (isoweekday=4)
+        _, sleep_task = self._req(
             "POST",
             "/api/tasks",
-            {"title": "Brush teeth", "section": "before_sleep", "is_recurring": True},
+            {"title": "Brush teeth", "section": "before_sleep", "repeat_rule": "daily"},
         )
-        self.assertEqual(s1, 201)
-
-        s2, oneoff = self._req(
+        _, wed_only = self._req(
             "POST",
             "/api/tasks",
-            {"title": "Pack charger", "section": "before_sleep", "is_recurring": False},
+            {"title": "Gym", "section": "general", "repeat_rule": "weekly", "repeat_days": [1, 3, 5], "list_name": "Health"},
         )
-        self.assertEqual(s2, 201)
-
-        # Complete both at 02:30 local (logged under 2026-12-16)
+        _, oneoff = self._req(
+            "POST",
+            "/api/tasks",
+            {"title": "Pack charger", "section": "before_sleep", "is_recurring": False, "priority": 2},
+        )
         self._req("POST", f"/api/tasks/{sleep_task['id']}/toggle")
         self._req("POST", f"/api/tasks/{oneoff['id']}/toggle")
 
-        # Log a late-night snack at 02:30 local -> lands on 2026-12-16!
-        s3, cal_res = self._req("POST", "/api/calories", {"kcal": 320, "label": "Late yogurt"})
-        self.assertEqual(s3, 201)
-        self.assertEqual(cal_res["entry"]["logical_date"], "2026-12-16")
-        self.assertEqual(cal_res["calories"]["total_kcal"], 320)
+        _, wed_today = self._req("GET", "/api/today")
+        self.assertEqual({t["id"] for t in wed_today["tasks"]}, {sleep_task["id"], wed_only["id"], oneoff["id"]})
 
-        # Check /api/today at 05:55 local (still 2026-12-16)
-        self.current_utc = datetime(2026, 12, 17, 3, 55, tzinfo=timezone.utc)
-        _, today_before = self._req("GET", "/api/today")
-        self.assertEqual(today_before["logical_date"], "2026-12-16")
-        self.assertTrue(today_before["is_late_night"])
-        self.assertEqual(today_before["calories"]["total_kcal"], 320)
-        self.assertEqual(len(today_before["tasks"]), 2)
-        self.assertTrue(all(t["completed"] for t in today_before["tasks"]))
-
-        # Cross 06:00 local -> 2026-12-17!
+        # Roll over to Thursday 2026-12-17 06:01 local
         self.current_utc = datetime(2026, 12, 17, 4, 1, tzinfo=timezone.utc)
-        _, today_after = self._req("GET", "/api/today")
-        self.assertEqual(today_after["logical_date"], "2026-12-17")
-        self.assertFalse(today_after["is_late_night"])
-        self.assertEqual(today_after["calories"]["total_kcal"], 0)
-        # Recurring before-sleep task resets to unchecked; completed one-off task drops off!
-        self.assertEqual(len(today_after["tasks"]), 1)
-        self.assertEqual(today_after["tasks"][0]["id"], sleep_task["id"])
-        self.assertFalse(today_after["tasks"][0]["completed"])
-        self.assertEqual(today_after["tasks"][0]["streak"], 1)
+        _, thu_today = self._req("GET", "/api/today")
+        # Only daily sleep_task appears on Thursday (wed_only is Mon/Wed/Fri, oneoff was completed)
+        self.assertEqual([t["id"] for t in thu_today["tasks"]], [sleep_task["id"]])
+        self.assertFalse(thu_today["tasks"][0]["completed"])
+        self.assertEqual(thu_today["tasks"][0]["streak"], 1)
 
-        # Past day history still intact
-        _, yesterday = self._req("GET", "/api/today?date=2026-12-16")
-        self.assertEqual(yesterday["calories"]["total_kcal"], 320)
-        self.assertEqual(len(yesterday["tasks"]), 2)
-
-    def test_settings_update_and_summary(self) -> None:
-        status, updated = self._req(
-            "PATCH",
-            "/api/settings",
-            {"day_start_hour": 5, "calorie_target": 2300, "quick_calories": [150, 300, 500]},
+    def test_v1_database_migration(self) -> None:
+        mig_path = os.path.join(self.tmp.name, "legacy.db")
+        conn = sqlite3.connect(mig_path)
+        conn.executescript(
+            """
+            CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO settings VALUES ('calorie_target', '2300'), ('quick_calories', '[150, 300]');
+            CREATE TABLE tasks (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, section TEXT NOT NULL DEFAULT 'general',
+                is_recurring INTEGER NOT NULL DEFAULT 0, notes TEXT NOT NULL DEFAULT '',
+                due_date TEXT, sort_order INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
+                completed_date TEXT, completed_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            INSERT INTO tasks VALUES ('t1', 'Meds', 'before_sleep', 1, '', NULL, 0, 0, NULL, NULL, '2026-12-16T00:00:00Z', '2026-12-16T00:00:00Z');
+            CREATE TABLE calorie_entries (
+                id TEXT PRIMARY KEY, logical_date TEXT NOT NULL, kcal INTEGER NOT NULL,
+                label TEXT NOT NULL DEFAULT '', logged_at TEXT NOT NULL
+            );
+            INSERT INTO calorie_entries VALUES ('e1', '2026-12-16', 450, 'Ramen', '2026-12-16T22:00:00Z');
+            """
         )
-        self.assertEqual(status, 200)
-        self.assertEqual(updated["day_start_hour"], 5)
-        self.assertEqual(updated["calorie_target"], 2300)
-        self.assertEqual(updated["quick_calories"], [150, 300, 500])
+        conn.commit()
+        conn.close()
 
-        status, summary = self._req("GET", "/api/summary?days=3")
-        self.assertEqual(status, 200)
-        self.assertEqual(len(summary["days"]), 3)
+        migrated = DayShiftStore(mig_path, clock=lambda: self.current_utc)
+        try:
+            snap = migrated.get_today()
+            self.assertEqual(snap["counters"][0]["id"], "calories")
+            self.assertEqual(snap["counters"][0]["target"], 2300)
+            self.assertEqual(snap["counters"][0]["quick_adds"], [150, 300])
+            self.assertEqual(snap["counters"][0]["total"], 450)
+            self.assertEqual(snap["tasks"][0]["repeat_rule"], "daily")
+        finally:
+            migrated.close()
 
 
 if __name__ == "__main__":

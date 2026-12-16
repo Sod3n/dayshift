@@ -13,11 +13,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import app.dayshift.ui.DayShiftRoot
 import app.dayshift.ui.MainViewModel
-import app.dayshift.ui.QuickDialog
+import app.dayshift.ui.QuickAction
 
 class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
-    private var pendingQuickDialog by mutableStateOf(QuickDialog.NONE)
+    private var pendingQuickAction by mutableStateOf<QuickAction?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -29,8 +29,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             DayShiftRoot(
                 vm = vm,
-                initialQuickDialog = pendingQuickDialog,
-                onQuickDialogConsumed = { pendingQuickDialog = QuickDialog.NONE },
+                initialQuickAction = pendingQuickAction,
+                onQuickActionConsumed = { pendingQuickAction = null },
             )
         }
     }
@@ -50,13 +50,17 @@ class MainActivity : ComponentActivity() {
 
     private fun consumeIntent(intent: Intent?) {
         when (intent?.action) {
-            ACTION_ADD_TASK -> pendingQuickDialog = QuickDialog.ADD_TASK
-            ACTION_ADD_CALORIE -> pendingQuickDialog = QuickDialog.ADD_CALORIE
+            ACTION_ADD_TASK -> pendingQuickAction = QuickAction.AddTask
+            ACTION_LOG_COUNTER -> {
+                val cid = intent.getStringExtra(EXTRA_COUNTER_ID)
+                pendingQuickAction = QuickAction.LogCounter(cid)
+            }
         }
     }
 
     companion object {
         const val ACTION_ADD_TASK = "app.dayshift.ACTION_ADD_TASK"
-        const val ACTION_ADD_CALORIE = "app.dayshift.ACTION_ADD_CALORIE"
+        const val ACTION_LOG_COUNTER = "app.dayshift.ACTION_LOG_COUNTER"
+        const val EXTRA_COUNTER_ID = "counter_id"
     }
 }

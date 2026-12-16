@@ -41,7 +41,7 @@
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
                 <action android:name="app.dayshift.widget.ACTION_TOGGLE_TASK" />
-                <action android:name="app.dayshift.widget.ACTION_QUICK_CAL" />
+                <action android:name="app.dayshift.widget.ACTION_QUICK_COUNTER" />
                 <action android:name="app.dayshift.widget.ACTION_REFRESH" />
             </intent-filter>
             <meta-data

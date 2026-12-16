@@ -48,15 +48,20 @@ class LocalStore(context: Context) {
         return next
     }
 
-    fun optimisticallyAddCalorie(kcal: Int): DaySnapshot? {
+    fun optimisticallyAddCounterEntry(counterId: String, amount: Int): DaySnapshot? {
         val snap = loadCachedToday() ?: return null
-        val newTotal = snap.calories.totalKcal + kcal
-        val next = snap.copy(
-            calories = snap.calories.copy(
-                totalKcal = newTotal,
-                remainingKcal = snap.calories.targetKcal - newTotal,
-            )
-        )
+        val updatedCounters = snap.counters.map { c ->
+            if (c.id == counterId) {
+                val newTotal = c.total + amount
+                c.copy(
+                    total = newTotal,
+                    remaining = if (c.target > 0) c.target - newTotal else 0,
+                )
+            } else {
+                c
+            }
+        }
+        val next = snap.copy(counters = updatedCounters)
         saveTodaySnapshot(next)
         return next
     }
