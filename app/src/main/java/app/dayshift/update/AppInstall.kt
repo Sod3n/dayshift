@@ -34,34 +34,55 @@ object AppInstall {
         }
     }
 
-    /** Downloads [url] to [to] with resume support and progress callbacks in [0f..1f]. */
+    /** Downloads [url] to [to] following redirects explicitly, with resume support and progress in [0f..1f]. */
     fun download(url: String, to: File, size: Long, progress: (Float) -> Unit) {
         to.parentFile!!.mkdirs()
         val part = File(to.path + ".part")
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 10_000
-            readTimeout = 30_000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "DayShift-Android")
-            if (part.length() > 0) setRequestProperty("Range", "bytes=${part.length()}-")
-        }
+        var currentUrl = url
+        var conn: HttpURLConnection? = null
         try {
-            val code = conn.responseCode
-            val append = code == 206
-            if (code != 200 && code != 206) error("HTTP $code")
-            val total = if (size > 0) size else (if (append) part.length() else 0L) + conn.contentLengthLong
-            var done = if (append) part.length() else 0L
-            conn.inputStream.use { input ->
-                FileOutputStream(part, append).use { out ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        done += n
-                        if (total > 0) progress((done.toFloat() / total).coerceIn(0f, 1f))
+            var hops = 0
+            while (true) {
+                val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 10_000
+                    readTimeout = 30_000
+                    instanceFollowRedirects = false
+                    setRequestProperty("User-Agent", "DayShift-Android")
+                    if (part.length() > 0) setRequestProperty("Range", "bytes=${part.length()}-")
+                }
+                val code = c.responseCode
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    val loc = c.getHeaderField("Location") ?: error("Redirect without Location")
+                    c.disconnect()
+                    if (++hops > 6) error("Too many redirects")
+                    currentUrl = URL(URL(currentUrl), loc).toString()
+                    continue
+                }
+                conn = c
+                val append = code == 206
+                if (code != 200 && code != 206) {
+                    if (code == 416 && part.exists()) {
+                        part.delete()
+                        c.disconnect()
+                        continue
+                    }
+                    error("HTTP $code")
+                }
+                val total = if (size > 0) size else (if (append) part.length() else 0L) + c.contentLengthLong
+                var done = if (append) part.length() else 0L
+                c.inputStream.use { input ->
+                    FileOutputStream(part, append).use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            done += n
+                            if (total > 0) progress((done.toFloat() / total).coerceIn(0f, 1f))
+                        }
                     }
                 }
+                break
             }
             if (size > 0 && part.length() != size) {
                 part.delete()
@@ -70,7 +91,7 @@ object AppInstall {
             if (to.exists()) to.delete()
             if (!part.renameTo(to)) error("Could not save update APK")
         } finally {
-            conn.disconnect()
+            conn?.disconnect()
         }
     }
 

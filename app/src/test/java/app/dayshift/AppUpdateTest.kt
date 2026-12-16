@@ -17,6 +17,22 @@ class AppUpdateTest {
     }
 
     @Test
+    fun parsesNewerReleaseFromWebRedirect() {
+        val rel = AppUpdate.newerFromRedirect(
+            "1.0.0",
+            "https://github.com/Sod3n/dayshift/releases/tag/v1.0.2",
+        )
+        assertNotNull(rel)
+        assertEquals("1.0.2", rel!!.version)
+        assertEquals(
+            "https://github.com/Sod3n/dayshift/releases/download/v1.0.2/DayShift-1.0.2.apk",
+            rel.apk,
+        )
+        assertNull(AppUpdate.newerFromRedirect("1.0.2", "https://github.com/Sod3n/dayshift/releases/tag/v1.0.2"))
+        assertNull(AppUpdate.newerFromRedirect("1.0.3", "https://github.com/Sod3n/dayshift/releases/tag/v1.0.2"))
+    }
+
+    @Test
     fun parsesNewerReleaseApk() {
         val json = """
             {

@@ -6,10 +6,15 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 
-/** Checks GitHub Releases for a newer APK version (adapted from e7-gear). */
+/**
+ * Checks GitHub Releases for a newer APK version.
+ * Uses the public github.com /releases/latest 302 redirect first to avoid
+ * api.github.com's 60 req/hr unauthenticated IP rate limit (HTTP 403 on shared VPN IPs).
+ */
 object AppUpdate {
     const val REPO = "Sod3n/dayshift"
-    const val LATEST = "https://api.github.com/repos/$REPO/releases/latest"
+    const val LATEST_WEB = "https://github.com/$REPO/releases/latest"
+    const val LATEST_API = "https://api.github.com/repos/$REPO/releases/latest"
 
     data class Release(
         val version: String,
@@ -20,7 +25,12 @@ object AppUpdate {
     )
 
     fun fetchLatest(installed: String): Release? {
-        val conn = (URL(LATEST).openConnection() as HttpURLConnection).apply {
+        // Primary: github.com redirect (no API rate limit)
+        val viaRedirect = runCatching { fetchViaRedirect(installed) }
+        if (viaRedirect.isSuccess) return viaRedirect.getOrNull()
+
+        // Fallback: GitHub REST API
+        val conn = (URL(LATEST_API).openConnection() as HttpURLConnection).apply {
             connectTimeout = 10_000
             readTimeout = 15_000
             setRequestProperty("Accept", "application/vnd.github+json")
@@ -35,6 +45,42 @@ object AppUpdate {
         } finally {
             conn.disconnect()
         }
+    }
+
+    private fun fetchViaRedirect(installed: String): Release? {
+        val conn = (URL(LATEST_WEB).openConnection() as HttpURLConnection).apply {
+            requestMethod = "HEAD"
+            instanceFollowRedirects = false
+            connectTimeout = 10_000
+            readTimeout = 15_000
+            setRequestProperty("User-Agent", "DayShift-Android/$installed")
+        }
+        try {
+            val code = conn.responseCode
+            if (code == 404) return null
+            if (code !in 300..399) error("Unexpected redirect status $code")
+            val location = conn.getHeaderField("Location") ?: error("Missing Location header")
+            return newerFromRedirect(installed, location)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /** Parses https://github.com/Sod3n/dayshift/releases/tag/v1.0.2 into a Release if newer than [installed]. */
+    fun newerFromRedirect(installed: String, locationUrl: String): Release? {
+        val marker = "/releases/tag/"
+        val idx = locationUrl.indexOf(marker)
+        if (idx < 0) return null
+        val tag = locationUrl.substring(idx + marker.length).substringBefore('?').substringBefore('#').trim()
+        val version = tag.removePrefix("v")
+        if (version.isBlank() || compare(version, installed) <= 0) return null
+        val apkUrl = "https://github.com/$REPO/releases/download/$tag/DayShift-$version.apk"
+        return Release(
+            version = version,
+            page = locationUrl,
+            apk = apkUrl,
+            size = 0L,
+        )
     }
 
     /** Returns the latest release when it's strictly newer than [installed] ("1.0.0"); tags are "v1.0.1". */
