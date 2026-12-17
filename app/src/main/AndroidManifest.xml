@@ -39,10 +39,8 @@
             android:exported="true"
             android:label="@string/widget_name">
             <intent-filter>
+                <!-- The widget's own taps use explicit intents and need no actions listed here -->
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-                <action android:name="app.dayshift.widget.ACTION_TOGGLE_TASK" />
-                <action android:name="app.dayshift.widget.ACTION_QUICK_COUNTER" />
-                <action android:name="app.dayshift.widget.ACTION_REFRESH" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"

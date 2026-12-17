@@ -78,20 +78,15 @@
             android:textStyle="bold" />
     </LinearLayout>
 
-    <!-- Pinned counters: one widget_counter_row each, each with its own quick-add and log buttons -->
-    <LinearLayout
-        android:id="@+id/widget_counters"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="2dp"
-        android:layout_marginBottom="6dp"
-        android:orientation="vertical" />
+    <!-- Pinned counters live in the list below (a folding COUNTERS group), not fixed up here.
+         Only RemoteViews-safe views in widget layouts: no Space, no plain View. -->
 
     <!-- Scrollable Task List -->
     <ListView
         android:id="@+id/widget_task_list"
         android:layout_width="match_parent"
         android:layout_height="0dp"
+        android:layout_marginTop="4dp"
         android:layout_weight="1"
         android:divider="#1AFFFFFF"
         android:dividerHeight="1dp" />

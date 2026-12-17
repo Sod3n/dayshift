@@ -100,6 +100,11 @@ class LocalStore(context: Context) {
         prefs.edit().putStringSet(KEY_WIDGET_FLIPPED, kept).apply()
     }
 
+    /** The widget's COUNTERS group: folded to a one-line summary until opened; stays as left. */
+    var widgetCountersFolded: Boolean
+        get() = prefs.getBoolean(KEY_WIDGET_COUNTERS_FOLDED, true)
+        set(value) = prefs.edit().putBoolean(KEY_WIDGET_COUNTERS_FOLDED, value).apply()
+
     fun optimisticallyToggleTask(taskId: String): DaySnapshot? = updateWidgetSnapshot { snap ->
         snap.copy(tasks = snap.tasks.map { t -> if (t.id == taskId) t.copy(completed = !t.completed) else t })
     }
@@ -131,6 +136,7 @@ class LocalStore(context: Context) {
         private const val KEY_WIDGET_OFFSET_AT = "widget_day_offset_at_ms"
         private const val KEY_WIDGET_DAY_JSON = "widget_day_snapshot_json"
         private const val KEY_WIDGET_FLIPPED = "widget_flipped_groups"
+        private const val KEY_WIDGET_COUNTERS_FOLDED = "widget_counters_folded"
         const val WIDGET_DAY_RESET_MS = 5 * 60 * 1000L
     }
 }

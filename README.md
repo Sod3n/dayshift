@@ -8,7 +8,7 @@ Personal Android tasks with checklists and streaks, plus general daily numeric c
 - **Limits for things you can do, not must:** at least N days between times and at most N times in 7 days (e.g. every 2–3 days, max 3 a week); until then the task shows when it's ready.
 - **Subtasks:** checklist items you can tick one by one (per day for recurring tasks); ticking the last one completes the task.
 - **Progress:** current streak, best streak, total completions and the last 28 days for every recurring task, plus a rough log of when you tick it (tick time, not when it was done) and the usual tick time.
-- **Interactive Android home-screen widget:** Scrollable checklist grouped by time of day with 1-tap check-off (subtasks too), ‹ › to tick yesterday or tomorrow (back to today after 5 minutes), a row per pinned counter (up to 4) with its progress bar, quick-add and log buttons, and automatic refresh at your rollover hour.
+- **Interactive Android home-screen widget:** Scrollable checklist grouped by time of day with 1-tap check-off (subtasks too), ‹ › to tick yesterday or tomorrow (back to today after 5 minutes), pinned counters in a folding group at the top of the list (one summary line until opened, then a row each with progress bar, quick-add and log buttons), and automatic refresh at your rollover hour.
 - **In-app GitHub Releases auto-updater:** Pull new versions right inside the app with signature verification.
 - **Clean REST API + CLI:** Zero-dependency Python + SQLite backend (`server/app.py`) so both the Android app and AI agents/scripts can read and edit tasks and counters.
 
