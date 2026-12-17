@@ -23,10 +23,16 @@ DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 # "section" is still accepted from older clients but every task is stored as "general".
 VALID_REPEAT_RULES = ("none", "daily", "weekly")
 VALID_DIRECTIONS = ("min", "max")
+# Where a task sits in the day; "" is "anytime" (not tied to a time of day).
+VALID_TIMES_OF_DAY = ("", "morning", "day", "evening")
+# Completions (ticked on their own day) the usual done time is the median of; entries in done_log.
+USUAL_TIME_SAMPLES = 14
+USUAL_TIME_MIN_SAMPLES = 3
+DONE_LOG_SIZE = 7
 MAX_BODY_BYTES = 256 * 1024
 MAX_SUBTASKS = 50
 RECENT_DAYS = 28
-API_VERSION = 3
+API_VERSION = 4
 # Subtask checks of one-off tasks don't depend on the day: they use this key instead of a date.
 ONE_OFF_CHECK_KEY = ""
 
@@ -164,6 +170,9 @@ class DayShiftStore:
                 repeat_days TEXT NOT NULL DEFAULT '[]',
                 list_name TEXT NOT NULL DEFAULT '',
                 priority INTEGER NOT NULL DEFAULT 0 CHECK(priority BETWEEN 0 AND 3),
+                time_of_day TEXT NOT NULL DEFAULT '',
+                min_gap_days INTEGER NOT NULL DEFAULT 0,
+                max_per_week INTEGER NOT NULL DEFAULT 0,
                 notes TEXT NOT NULL DEFAULT '',
                 due_date TEXT,
                 sort_order INTEGER NOT NULL DEFAULT 0,
@@ -240,6 +249,13 @@ class DayShiftStore:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN list_name TEXT NOT NULL DEFAULT ''")
         if "priority" not in cols:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+        # v1.2: time-of-day groups and availability limits (min days between, max per 7 days)
+        if "time_of_day" not in cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN time_of_day TEXT NOT NULL DEFAULT ''")
+        if "min_gap_days" not in cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN min_gap_days INTEGER NOT NULL DEFAULT 0")
+        if "max_per_week" not in cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN max_per_week INTEGER NOT NULL DEFAULT 0")
 
         # Merge the old "before_sleep" section into the single task list, once:
         # renumber sort_order so former before-sleep tasks come after the others.
@@ -351,36 +367,74 @@ class DayShiftStore:
             return target.isoweekday() in (repeat_days or [1, 2, 3, 4, 5, 6, 7])
         return False
 
-    def _task_stats(
-        self,
-        task_id: str,
-        repeat_rule: str,
-        repeat_days: list[int],
-        ref_date: date,
-        created_on: date,
-    ) -> dict[str, Any]:
-        """Streak, best streak, total completions and a recent-days string for a recurring task.
+    @staticmethod
+    def _available_on(done: set[date], day: date, min_gap: int, max_week: int) -> bool:
+        """Whether a task with limits may be done on day, given the days it was done before it.
 
-        A streak counts done days in a row; a scheduled day that wasn't done breaks it, an
-        unscheduled day doesn't. ref_date itself never breaks the streak (the day isn't over).
-        recent has RECENT_DAYS chars ending at ref_date: 1 done, 0 missed, - not scheduled,
-        before the task existed, or ref_date not done yet.
+        min_gap: days that must pass since the last time (2 = done Mon, again from Wed).
+        max_week: at most this many times in any 7 days, day included.
         """
+        before = [d for d in done if d < day]
+        if min_gap > 0 and before and (day - max(before)).days < min_gap:
+            return False
+        if max_week > 0 and sum(1 for d in before if (day - d).days <= 6) >= max_week:
+            return False
+        return True
+
+    @staticmethod
+    def _limit_slack(min_gap: int, max_week: int) -> int:
+        """Most days between two completions that still keep a limited task on track:
+        min_gap 2 and max 3 a week means every 2-3 days, so 3."""
+        slack = min_gap + 1 if min_gap > 0 else 1
+        if max_week > 0:
+            slack = max(slack, -(-7 // max_week))
+        return slack
+
+    def _task_stats(self, row: sqlite3.Row, ref_date: date) -> dict[str, Any]:
+        """Streaks, availability and done times of a recurring task as seen on ref_date.
+
+        A streak counts done days in a row; a missed day breaks it, other days don't.
+        ref_date itself never breaks the streak (the day isn't over). recent has RECENT_DAYS
+        chars ending at ref_date: 1 done, 0 missed, - anything else.
+
+        Missed means scheduled and not done. A task with limits (min_gap_days, max_per_week)
+        is optional while it is allowed, so a day only counts as missed once it is allowed
+        and the last completion is at least _limit_slack days back (it became overdue).
+        """
+        task_id = row["id"]
+        rule = row["repeat_rule"]
+        rdays = self._parse_repeat_days(row["repeat_days"])
+        min_gap = row["min_gap_days"]
+        max_week = row["max_per_week"]
+        limited = min_gap > 0 or max_week > 0
+        created_on = date.fromisoformat(row["created_at"][:10])
+
         rows = self._conn.execute(
-            "SELECT logical_date FROM task_completions WHERE task_id = ?",
+            "SELECT logical_date, completed_at FROM task_completions WHERE task_id = ? ORDER BY logical_date DESC",
             (task_id,),
         ).fetchall()
         all_dates = {date.fromisoformat(r["logical_date"]) for r in rows}
         dates = {d for d in all_dates if d <= ref_date}
         start = min([created_on, *dates]) if dates else created_on
         one_day = timedelta(days=1)
+        slack = self._limit_slack(min_gap, max_week)
+
+        def missed(d: date) -> bool:
+            if d in dates or not self._task_scheduled_on(rule, rdays, d):
+                return False
+            if not limited:
+                return True
+            if not self._available_on(all_dates, d, min_gap, max_week):
+                return False
+            last = max((x for x in dates if x < d), default=None)
+            return last is not None and (d - last).days >= slack
 
         streak = 0
         cursor = ref_date if ref_date in dates else ref_date - one_day
         while cursor >= start:
             if cursor in dates:
                 streak += 1
-            elif self._task_scheduled_on(repeat_rule, repeat_days, cursor):
+            elif missed(cursor):
                 break
             cursor -= one_day
 
@@ -390,7 +444,7 @@ class DayShiftStore:
             if cursor in dates:
                 run += 1
                 best = max(best, run)
-            elif self._task_scheduled_on(repeat_rule, repeat_days, cursor):
+            elif missed(cursor):
                 run = 0
             cursor += one_day
         best = max(best, streak)
@@ -400,16 +454,67 @@ class DayShiftStore:
             d = ref_date - timedelta(days=offset)
             if d in dates:
                 recent.append("1")
-            elif d < start or d == ref_date or not self._task_scheduled_on(repeat_rule, repeat_days, d):
+            elif d < start or d == ref_date or not missed(d):
                 recent.append("-")
             else:
                 recent.append("0")
+
+        available = True
+        available_on = None
+        if limited and ref_date not in all_dates:
+            available = self._available_on(all_dates, ref_date, min_gap, max_week)
+            if not available:
+                for ahead in range(1, 15):
+                    nxt = ref_date + timedelta(days=ahead)
+                    if self._available_on(all_dates, nxt, min_gap, max_week):
+                        available_on = nxt.isoformat()
+                        break
+
+        usual_time, samples, done_log = self._done_times(rows)
         return {
             "streak": streak,
             "best_streak": best,
             "total_done": len(all_dates),
             "recent": "".join(recent),
+            "available": available,
+            "available_on": available_on,
+            "usual_time": usual_time,
+            "usual_time_samples": samples,
+            "done_log": done_log,
         }
+
+    def _done_times(self, rows: list[sqlite3.Row]) -> tuple[str | None, int, list[dict[str, Any]]]:
+        """When a task gets done: the median local time of its latest completions, and a log of
+        the last few. Rows are (logical_date, completed_at), newest first. A completion ticked
+        on another day (back-filled, imported or ticked ahead) has no real time: it is left out
+        of the median and shows time None in the log."""
+        settings = self.get_settings()
+        tz = ZoneInfo(settings["timezone"])
+        day_start = settings["day_start_hour"]
+        minutes: list[float] = []
+        log: list[dict[str, Any]] = []
+        for r in rows:
+            day = date.fromisoformat(r["logical_date"])
+            try:
+                at = datetime.fromisoformat(r["completed_at"].replace("Z", "+00:00")).astimezone(tz)
+            except ValueError:
+                continue
+            offset = (at - datetime.combine(day, time(day_start), tz)).total_seconds() / 60
+            same_day = 0 <= offset < 24 * 60
+            if len(log) < DONE_LOG_SIZE:
+                log.append({"date": day.isoformat(), "time": at.strftime("%H:%M") if same_day else None})
+            if same_day and len(minutes) < USUAL_TIME_SAMPLES:
+                minutes.append(offset)
+            if len(log) >= DONE_LOG_SIZE and len(minutes) >= USUAL_TIME_SAMPLES:
+                break
+        # Too few to say: with two, the middle of 14:00 and 03:00 is a time it was never done
+        if len(minutes) < USUAL_TIME_MIN_SAMPLES:
+            return None, len(minutes), log
+        minutes.sort()
+        mid = len(minutes) // 2
+        median = minutes[mid] if len(minutes) % 2 else (minutes[mid - 1] + minutes[mid]) / 2
+        usual = datetime.combine(date(2000, 1, 1), time(day_start)) + timedelta(minutes=round(median))
+        return usual.strftime("%H:%M"), len(minutes), log
 
     def _subtasks_for(self, task_id: str, check_key: str) -> list[dict[str, Any]]:
         rows = self._conn.execute(
@@ -448,12 +553,15 @@ class DayShiftStore:
         if is_recurring:
             completed_at = completion_map.get(row["id"])
             completed = completed_at is not None
-            created_on = date.fromisoformat(row["created_at"][:10])
-            stats = self._task_stats(row["id"], repeat_rule, repeat_days, target_date, created_on)
+            stats = self._task_stats(row, target_date)
         else:
             completed = row["completed_date"] is not None
             completed_at = row["completed_at"]
-            stats = {"streak": 0, "best_streak": 0, "total_done": 1 if completed else 0, "recent": ""}
+            stats = {
+                "streak": 0, "best_streak": 0, "total_done": 1 if completed else 0, "recent": "",
+                "available": True, "available_on": None,
+                "usual_time": None, "usual_time_samples": 0, "done_log": [],
+            }
         check_key = target_date.isoformat() if is_recurring else ONE_OFF_CHECK_KEY
         return {
             "id": row["id"],
@@ -464,6 +572,9 @@ class DayShiftStore:
             "repeat_days": repeat_days,
             "list_name": row["list_name"],
             "priority": row["priority"],
+            "time_of_day": row["time_of_day"],
+            "min_gap_days": row["min_gap_days"],
+            "max_per_week": row["max_per_week"],
             "notes": row["notes"],
             "due_date": row["due_date"],
             "sort_order": row["sort_order"],
@@ -814,12 +925,49 @@ class DayShiftStore:
         is_rec = 1 if rule != "none" else 0
         return rule, days, is_rec
 
+    @staticmethod
+    def _int_field(payload: dict[str, Any], key: str, default: int, lo: int, hi: int) -> int:
+        if key not in payload or payload[key] is None:
+            return default
+        raw = payload[key]
+        if isinstance(raw, bool):
+            raise ValueError(f"{key} must be an integer {lo}..{hi}")
+        try:
+            val = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key} must be an integer {lo}..{hi}") from exc
+        if not (lo <= val <= hi):
+            raise ValueError(f"{key} must be an integer {lo}..{hi}")
+        return val
+
+    def _normalize_day_fields(
+        self,
+        payload: dict[str, Any],
+        is_recurring: int,
+        existing: sqlite3.Row | None = None,
+    ) -> tuple[str, int, int]:
+        """time_of_day ("anytime" means ""), min_gap_days 0..30 and max_per_week 0..7 (0 = no limit).
+        Limits only apply to recurring tasks; a one-off task gets 0 for both."""
+        tod = existing["time_of_day"] if existing is not None else ""
+        if "time_of_day" in payload:
+            tod = str(payload["time_of_day"] or "").strip().lower()
+            if tod == "anytime":
+                tod = ""
+            if tod not in VALID_TIMES_OF_DAY:
+                raise ValueError("time_of_day must be one of anytime, morning, day, evening")
+        gap = self._int_field(payload, "min_gap_days", existing["min_gap_days"] if existing is not None else 0, 0, 30)
+        week = self._int_field(payload, "max_per_week", existing["max_per_week"] if existing is not None else 0, 0, 7)
+        if not is_recurring:
+            gap = week = 0
+        return tod, gap, week
+
     def create_task(self, payload: dict[str, Any]) -> dict[str, Any]:
         title = str(payload.get("title", "")).strip()
         if not title:
             raise ValueError("title is required")
         subtasks = self._parse_subtasks(payload["subtasks"]) if "subtasks" in payload else []
         repeat_rule, repeat_days, is_recurring = self._normalize_repeat(payload)
+        time_of_day, min_gap, max_week = self._normalize_day_fields(payload, is_recurring)
         list_name = str(payload.get("list_name", "")).strip()
         priority = int(payload.get("priority", 0))
         if not (0 <= priority <= 3):
@@ -837,12 +985,14 @@ class DayShiftStore:
                 """
                 INSERT INTO tasks
                     (id, title, section, is_recurring, repeat_rule, repeat_days, list_name, priority,
+                     time_of_day, min_gap_days, max_per_week,
                      notes, due_date, sort_order, archived, created_at, updated_at)
-                VALUES (?, ?, 'general', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                VALUES (?, ?, 'general', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                 """,
                 (
                     task_id, title, is_recurring, repeat_rule, json.dumps(repeat_days),
-                    list_name, priority, notes, due_date, sort_order, now_iso, now_iso,
+                    list_name, priority, time_of_day, min_gap, max_week,
+                    notes, due_date, sort_order, now_iso, now_iso,
                 ),
             )
             self._replace_subtasks(task_id, subtasks)
@@ -868,6 +1018,7 @@ class DayShiftStore:
                 existing_rule=existing["repeat_rule"],
                 existing_days=self._parse_repeat_days(existing["repeat_days"]),
             )
+            time_of_day, min_gap, max_week = self._normalize_day_fields(payload, is_recurring, existing)
             list_name = existing["list_name"]
             if "list_name" in payload:
                 list_name = str(payload["list_name"]).strip()
@@ -896,13 +1047,14 @@ class DayShiftStore:
                 """
                 UPDATE tasks
                 SET title = ?, section = 'general', is_recurring = ?, repeat_rule = ?, repeat_days = ?,
-                    list_name = ?, priority = ?, notes = ?, due_date = ?, sort_order = ?,
-                    archived = ?, updated_at = ?
+                    list_name = ?, priority = ?, time_of_day = ?, min_gap_days = ?, max_per_week = ?,
+                    notes = ?, due_date = ?, sort_order = ?, archived = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
                     title, is_recurring, repeat_rule, json.dumps(repeat_days),
-                    list_name, priority, notes, due_date, sort_order, archived, now_iso, task_id,
+                    list_name, priority, time_of_day, min_gap, max_week,
+                    notes, due_date, sort_order, archived, now_iso, task_id,
                 ),
             )
             if subtasks is not None:

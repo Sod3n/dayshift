@@ -26,93 +26,126 @@ class DayShiftWidgetProvider : AppWidgetProvider() {
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         renderAll(context, appWidgetManager, appWidgetIds)
+        inBackground { syncFromServer(context) }
+    }
+
+    override fun onReceive(context: Context, intent: Intent) {
+        super.onReceive(context, intent)
+        when (intent.action) {
+            ACTION_LIST_CLICK -> onListClick(context, intent)
+            ACTION_QUICK_COUNTER -> {
+                val counterId = intent.getStringExtra(EXTRA_COUNTER_ID) ?: return
+                val amount = intent.getIntExtra(EXTRA_AMOUNT, 0)
+                if (amount == 0) return
+                val store = LocalStore(context)
+                val date = shownOtherDate(store)
+                store.optimisticallyAddCounterEntry(counterId, amount) ?: return
+                keepShownDay(context, store)
+                refreshWidgets(context)
+                inBackground {
+                    if (store.isConfigured) {
+                        val api = ApiClient(store.serverUrl, store.apiToken)
+                        runCatching { api.addCounterEntry(counterId, amount, "Quick +$amount", date = date) }
+                        syncFromServer(context)
+                    }
+                }
+            }
+            ACTION_DAY_PREV, ACTION_DAY_NEXT -> {
+                val store = LocalStore(context)
+                if (store.loadCachedToday() == null) return
+                val delta = if (intent.action == ACTION_DAY_PREV) -1 else 1
+                val next = (store.widgetDayOffset() + delta).coerceIn(-1, 1)
+                store.setWidgetDayOffset(next)
+                scheduleDayReset(context, next != 0)
+                refreshWidgets(context)
+                inBackground { syncFromServer(context) }
+            }
+            ACTION_DAY_RESET -> {
+                LocalStore(context).setWidgetDayOffset(0)
+                scheduleDayReset(context, false)
+                refreshWidgets(context)
+            }
+            ACTION_REFRESH -> inBackground { syncFromServer(context) }
+        }
+    }
+
+    /** A tap in the task list: the day banner goes back to today, a group header folds/unfolds,
+     *  a task or subtask toggles on the shown day. */
+    private fun onListClick(context: Context, intent: Intent) {
+        val store = LocalStore(context)
+        if (intent.getBooleanExtra(EXTRA_GO_TODAY, false)) {
+            store.setWidgetDayOffset(0)
+            scheduleDayReset(context, false)
+            refreshWidgets(context)
+            return
+        }
+        intent.getStringExtra(EXTRA_GROUP)?.let { group ->
+            val date = store.widgetDate() ?: return
+            store.flipWidgetGroup(date, group)
+            keepShownDay(context, store)
+            refreshWidgets(context)
+            return
+        }
+        val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: return
+        val subtaskId = intent.getStringExtra(EXTRA_SUBTASK_ID)
+        val shown = store.loadWidgetSnapshot() ?: return
+        val date = shownOtherDate(store)
+        // Send the state we want (not a blind toggle) so double taps can't flip it back
+        val before = shown.tasks.firstOrNull { it.id == taskId }
+        val wantDone = if (subtaskId != null) {
+            before?.subtasks?.firstOrNull { it.id == subtaskId }?.done?.not()
+        } else {
+            before?.completed?.not()
+        }
+        if (subtaskId != null) {
+            store.optimisticallyToggleSubtask(taskId, subtaskId)
+        } else {
+            store.optimisticallyToggleTask(taskId)
+        }
+        keepShownDay(context, store)
+        refreshWidgets(context)
+        inBackground {
+            if (store.isConfigured) {
+                val api = ApiClient(store.serverUrl, store.apiToken)
+                runCatching {
+                    if (subtaskId != null) api.toggleSubtask(subtaskId, date = date, done = wantDone)
+                    else api.toggleTask(taskId, date = date, completed = wantDone)
+                }
+                syncFromServer(context)
+            }
+        }
+    }
+
+    private fun inBackground(block: suspend () -> Unit) {
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                syncFromServer(context)
+                block()
             } finally {
                 pending.finish()
             }
         }
     }
 
-    override fun onReceive(context: Context, intent: Intent) {
-        super.onReceive(context, intent)
-        when (intent.action) {
-            ACTION_TOGGLE_TASK -> {
-                val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: return
-                val subtaskId = intent.getStringExtra(EXTRA_SUBTASK_ID)
-                val store = LocalStore(context)
-                // Send the state we want (not a blind toggle) so double taps can't flip it back
-                val before = store.loadCachedToday()?.tasks?.firstOrNull { it.id == taskId }
-                val wantDone = if (subtaskId != null) {
-                    before?.subtasks?.firstOrNull { it.id == subtaskId }?.done?.not()
-                } else {
-                    before?.completed?.not()
-                }
-                if (subtaskId != null) {
-                    store.optimisticallyToggleSubtask(taskId, subtaskId)
-                } else {
-                    store.optimisticallyToggleTask(taskId)
-                }
-                refreshWidgets(context)
-                val pending = goAsync()
-                CoroutineScope(Dispatchers.IO).launch {
-                    try {
-                        if (store.isConfigured) {
-                            val api = ApiClient(store.serverUrl, store.apiToken)
-                            runCatching {
-                                if (subtaskId != null) api.toggleSubtask(subtaskId, done = wantDone)
-                                else api.toggleTask(taskId, completed = wantDone)
-                            }
-                            syncFromServer(context)
-                        }
-                    } finally {
-                        pending.finish()
-                    }
-                }
-            }
-            ACTION_QUICK_COUNTER -> {
-                val counterId = intent.getStringExtra(EXTRA_COUNTER_ID) ?: return
-                val amount = intent.getIntExtra(EXTRA_AMOUNT, 0)
-                if (amount == 0) return
-                val store = LocalStore(context)
-                store.optimisticallyAddCounterEntry(counterId, amount)
-                refreshWidgets(context)
-                val pending = goAsync()
-                CoroutineScope(Dispatchers.IO).launch {
-                    try {
-                        if (store.isConfigured) {
-                            val api = ApiClient(store.serverUrl, store.apiToken)
-                            runCatching { api.addCounterEntry(counterId, amount, "Quick +$amount") }
-                            syncFromServer(context)
-                        }
-                    } finally {
-                        pending.finish()
-                    }
-                }
-            }
-            ACTION_REFRESH -> {
-                val pending = goAsync()
-                CoroutineScope(Dispatchers.IO).launch {
-                    try {
-                        syncFromServer(context)
-                    } finally {
-                        pending.finish()
-                    }
-                }
-            }
-        }
-    }
-
     companion object {
-        const val ACTION_TOGGLE_TASK = "app.dayshift.widget.ACTION_TOGGLE_TASK"
+        const val ACTION_LIST_CLICK = "app.dayshift.widget.ACTION_LIST_CLICK"
         const val ACTION_QUICK_COUNTER = "app.dayshift.widget.ACTION_QUICK_COUNTER"
         const val ACTION_REFRESH = "app.dayshift.widget.ACTION_REFRESH"
+        const val ACTION_DAY_PREV = "app.dayshift.widget.ACTION_DAY_PREV"
+        const val ACTION_DAY_NEXT = "app.dayshift.widget.ACTION_DAY_NEXT"
+        const val ACTION_DAY_RESET = "app.dayshift.widget.ACTION_DAY_RESET"
         const val EXTRA_TASK_ID = "task_id"
         const val EXTRA_SUBTASK_ID = "subtask_id"
+        const val EXTRA_GROUP = "group"
+        const val EXTRA_GO_TODAY = "go_today"
         const val EXTRA_COUNTER_ID = "counter_id"
         const val EXTRA_AMOUNT = "amount"
+
+        private const val MAX_WIDGET_COUNTERS = 4
+        private const val AMBER = 0xFFFBBF24.toInt()
+        private const val TEXT = 0xFFF3F5FA.toInt()
+        private const val MUTED = 0xFF9BA4BC.toInt()
+        private const val DIM = 0xFF4B5263.toInt()
 
         fun refreshWidgets(context: Context) {
             val mgr = AppWidgetManager.getInstance(context)
@@ -123,6 +156,18 @@ class DayShiftWidgetProvider : AppWidgetProvider() {
             mgr.notifyAppWidgetViewDataChanged(ids, R.id.widget_task_list)
         }
 
+        /** The shown day's date when it isn't today; null sends the tap to the server's today. */
+        private fun shownOtherDate(store: LocalStore): String? =
+            if (store.widgetDayOffset() != 0) store.widgetDate() else null
+
+        /** Any tap while yesterday/tomorrow is shown restarts its countdown back to today. */
+        private fun keepShownDay(context: Context, store: LocalStore) {
+            val offset = store.widgetDayOffset()
+            if (offset == 0) return
+            store.setWidgetDayOffset(offset)
+            scheduleDayReset(context, true)
+        }
+
         private fun syncFromServer(context: Context) {
             val store = LocalStore(context)
             if (!store.isConfigured) {
@@ -130,10 +175,14 @@ class DayShiftWidgetProvider : AppWidgetProvider() {
                 return
             }
             runCatching {
-                val raw = ApiClient(store.serverUrl, store.apiToken).getTodayRaw()
+                val api = ApiClient(store.serverUrl, store.apiToken)
+                val raw = api.getTodayRaw()
                 store.saveTodayRaw(raw)
                 val snap = DayShiftJson.parseDaySnapshot(raw)
                 scheduleNextRollover(context, snap.nextResetAt)
+                if (store.widgetDayOffset() != 0) {
+                    store.widgetDate()?.let { store.saveWidgetDayRaw(api.getTodayRaw(it)) }
+                }
             }
             refreshWidgets(context)
         }
@@ -157,7 +206,28 @@ class DayShiftWidgetProvider : AppWidgetProvider() {
             am.setAndAllowWhileIdle(AlarmManager.RTC, triggerMs, pi)
         }
 
-        private const val MAX_WIDGET_COUNTERS = 4
+        /** Brings the widget back to today a while after the last tap on another day. */
+        private fun scheduleDayReset(context: Context, on: Boolean) {
+            val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val intent = Intent(context, DayShiftWidgetProvider::class.java).apply {
+                action = ACTION_DAY_RESET
+            }
+            val pi = PendingIntent.getBroadcast(
+                context,
+                9002,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            if (on) {
+                am.setAndAllowWhileIdle(
+                    AlarmManager.RTC,
+                    System.currentTimeMillis() + LocalStore.WIDGET_DAY_RESET_MS + 1_000L,
+                    pi,
+                )
+            } else {
+                am.cancel(pi)
+            }
+        }
 
         private fun counterRow(context: Context, appWidgetId: Int, index: Int, counter: CounterItem): RemoteViews {
             val row = RemoteViews(context.packageName, R.layout.widget_counter_row)
@@ -212,32 +282,59 @@ class DayShiftWidgetProvider : AppWidgetProvider() {
             return row
         }
 
+        private fun broadcast(context: Context, action: String, requestCode: Int): PendingIntent =
+            PendingIntent.getBroadcast(
+                context,
+                requestCode,
+                Intent(context, DayShiftWidgetProvider::class.java).apply { this.action = action },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
         private fun renderAll(context: Context, mgr: AppWidgetManager, ids: IntArray) {
             val store = LocalStore(context)
-            val snapshot = store.loadCachedToday()
+            val today = store.loadCachedToday()
+            val offset = store.widgetDayOffset()
+            val shownDate = store.widgetDate()
+            val snapshot = store.loadWidgetSnapshot()
 
             for (appWidgetId in ids) {
                 val rv = RemoteViews(context.packageName, R.layout.widget_dayshift)
 
-                if (snapshot != null) {
-                    val dateLabel = DayShiftJson.formatLogicalDate(snapshot.logicalDate)
-                    val title = if (snapshot.isLateNight) "$dateLabel · 🌙" else dateLabel
-                    rv.setTextViewText(R.id.widget_date, title)
-
-                    // Every pinned counter gets its own row with quick-add and log buttons
-                    // (previously only the first one had buttons, the rest were a text line)
-                    rv.removeAllViews(R.id.widget_counters)
-                    val pinned = snapshot.pinnedCounters.take(MAX_WIDGET_COUNTERS)
-                    pinned.forEachIndexed { index, counter ->
-                        rv.addView(R.id.widget_counters, counterRow(context, appWidgetId, index, counter))
+                if (today != null && shownDate != null) {
+                    val dateLabel = DayShiftJson.formatLogicalDate(shownDate)
+                    val shortDate = dateLabel.substringAfter(", ")
+                    val title = when {
+                        offset < 0 -> "Yesterday, $shortDate"
+                        offset > 0 -> "Tomorrow, $shortDate"
+                        today.isLateNight -> "$dateLabel · 🌙"
+                        else -> dateLabel
                     }
-                    rv.setViewVisibility(R.id.widget_counters, if (pinned.isEmpty()) View.GONE else View.VISIBLE)
+                    rv.setTextViewText(R.id.widget_date, title)
+                    rv.setTextColor(R.id.widget_date, if (offset != 0) AMBER else TEXT)
+                    rv.setTextColor(R.id.widget_btn_prev_day, if (offset > -1) MUTED else DIM)
+                    rv.setTextColor(R.id.widget_btn_next_day, if (offset < 1) MUTED else DIM)
 
-                    val hasTasks = snapshot.tasks.isNotEmpty()
-                    rv.setViewVisibility(R.id.widget_task_list, if (hasTasks) View.VISIBLE else View.GONE)
-                    rv.setViewVisibility(R.id.widget_empty, if (hasTasks) View.GONE else View.VISIBLE)
-                    if (!hasTasks) {
-                        rv.setTextViewText(R.id.widget_empty, "All clear — tap + Task to add")
+                    rv.removeAllViews(R.id.widget_counters)
+                    if (snapshot != null) {
+                        // Every pinned counter gets its own row with quick-add and log buttons
+                        val pinned = snapshot.pinnedCounters.take(MAX_WIDGET_COUNTERS)
+                        pinned.forEachIndexed { index, counter ->
+                            rv.addView(R.id.widget_counters, counterRow(context, appWidgetId, index, counter))
+                        }
+                        rv.setViewVisibility(R.id.widget_counters, if (pinned.isEmpty()) View.GONE else View.VISIBLE)
+
+                        // Tasks a limit doesn't allow yet stay out of the widget until they are
+                        val hasTasks = snapshot.tasks.any { !it.isWaiting }
+                        rv.setViewVisibility(R.id.widget_task_list, if (hasTasks) View.VISIBLE else View.GONE)
+                        rv.setViewVisibility(R.id.widget_empty, if (hasTasks) View.GONE else View.VISIBLE)
+                        if (!hasTasks) {
+                            rv.setTextViewText(R.id.widget_empty, "All clear — tap + Task to add")
+                        }
+                    } else {
+                        rv.setViewVisibility(R.id.widget_counters, View.GONE)
+                        rv.setViewVisibility(R.id.widget_task_list, View.GONE)
+                        rv.setViewVisibility(R.id.widget_empty, View.VISIBLE)
+                        rv.setTextViewText(R.id.widget_empty, "Loading $dateLabel…")
                     }
                 } else {
                     rv.setTextViewText(R.id.widget_date, "DayShift")
@@ -248,7 +345,6 @@ class DayShiftWidgetProvider : AppWidgetProvider() {
                     rv.setTextViewText(R.id.widget_empty, "Tap to configure server & API token")
                 }
 
-                // Header date opens main app
                 val openMain = Intent(context, MainActivity::class.java).apply {
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 }
@@ -258,8 +354,20 @@ class DayShiftWidgetProvider : AppWidgetProvider() {
                     openMain,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 )
-                rv.setOnClickPendingIntent(R.id.widget_date, openMainPi)
+                // The date opens the app; on yesterday/tomorrow it goes back to today instead
+                rv.setOnClickPendingIntent(
+                    R.id.widget_date,
+                    if (offset != 0) broadcast(context, ACTION_DAY_RESET, appWidgetId * 10 + 7) else openMainPi,
+                )
                 rv.setOnClickPendingIntent(R.id.widget_empty, openMainPi)
+                rv.setOnClickPendingIntent(
+                    R.id.widget_btn_prev_day,
+                    broadcast(context, ACTION_DAY_PREV, appWidgetId * 10 + 8),
+                )
+                rv.setOnClickPendingIntent(
+                    R.id.widget_btn_next_day,
+                    broadcast(context, ACTION_DAY_NEXT, appWidgetId * 10 + 9),
+                )
 
                 // + Task opens MainActivity directly into Add Task dialog
                 val addTaskIntent = Intent(context, MainActivity::class.java).apply {
@@ -276,18 +384,9 @@ class DayShiftWidgetProvider : AppWidgetProvider() {
                     ),
                 )
 
-                // Refresh button
-                val refreshIntent = Intent(context, DayShiftWidgetProvider::class.java).apply {
-                    action = ACTION_REFRESH
-                }
                 rv.setOnClickPendingIntent(
                     R.id.widget_btn_refresh,
-                    PendingIntent.getBroadcast(
-                        context,
-                        appWidgetId * 10 + 5,
-                        refreshIntent,
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                    ),
+                    broadcast(context, ACTION_REFRESH, appWidgetId * 10 + 5),
                 )
 
                 // Bind scrollable ListView adapter
@@ -300,15 +399,15 @@ class DayShiftWidgetProvider : AppWidgetProvider() {
                 rv.setEmptyView(R.id.widget_task_list, R.id.widget_empty)
 
                 // Explicit Intent + FLAG_MUTABLE required on Android 14+ for collection item fillInIntent
-                val toggleTemplate = Intent(context, DayShiftWidgetProvider::class.java).apply {
-                    action = ACTION_TOGGLE_TASK
+                val listTemplate = Intent(context, DayShiftWidgetProvider::class.java).apply {
+                    action = ACTION_LIST_CLICK
                 }
                 rv.setPendingIntentTemplate(
                     R.id.widget_task_list,
                     PendingIntent.getBroadcast(
                         context,
                         appWidgetId * 10 + 6,
-                        toggleTemplate,
+                        listTemplate,
                         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
                     ),
                 )

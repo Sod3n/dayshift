@@ -66,6 +66,10 @@ import app.dayshift.data.CounterItem
 import app.dayshift.data.DayShiftJson
 import app.dayshift.data.DaySnapshot
 import app.dayshift.data.Subtask
+import app.dayshift.data.DayPart
+import app.dayshift.data.TaskGroup
+import app.dayshift.data.TaskDraft
+import app.dayshift.data.groupTasks
 import app.dayshift.data.TaskItem
 import org.json.JSONObject
 import java.time.ZoneId
@@ -84,6 +88,7 @@ fun DayShiftRoot(
 ) {
     var showSettings by remember { mutableStateOf(!vm.isConfigured) }
     var addingTask by remember { mutableStateOf(false) }
+    var newTaskPart by remember { mutableStateOf(DayPart.ANYTIME) }
     var editingTask by remember { mutableStateOf<TaskItem?>(null) }
     var showCreateCounter by remember { mutableStateOf(false) }
     var editingCounter by remember { mutableStateOf<CounterItem?>(null) }
@@ -94,6 +99,7 @@ fun DayShiftRoot(
             showSettings = false
             when (initialQuickAction) {
                 QuickAction.AddTask -> {
+                    newTaskPart = DayPart.ANYTIME
                     addingTask = true
                     onQuickActionConsumed()
                 }
@@ -121,7 +127,10 @@ fun DayShiftRoot(
             TodayScreen(
                 vm = vm,
                 onOpenSettings = { showSettings = true },
-                onAddTask = { addingTask = true },
+                onAddTask = { part ->
+                    newTaskPart = part
+                    addingTask = true
+                },
                 onEditTask = { editingTask = it },
                 onCreateCounter = { showCreateCounter = true },
                 onEditCounter = { editingCounter = it },
@@ -133,9 +142,10 @@ fun DayShiftRoot(
             TaskEditorDialog(
                 existing = null,
                 defaultRepeatRule = "none",
+                defaultTimeOfDay = newTaskPart.key,
                 onDismiss = { addingTask = false },
-                onSave = { title, repeatRule, repeatDays, listName, priority, notes, subtasks ->
-                    vm.createTask(title, repeatRule, repeatDays, listName, priority, notes, subtasks)
+                onSave = { draft ->
+                    vm.createTask(draft)
                     addingTask = false
                 },
                 onDelete = null,
@@ -146,9 +156,10 @@ fun DayShiftRoot(
             TaskEditorDialog(
                 existing = task,
                 defaultRepeatRule = task.repeatRule,
+                defaultTimeOfDay = task.timeOfDay,
                 onDismiss = { editingTask = null },
-                onSave = { title, repeatRule, repeatDays, listName, priority, notes, subtasks ->
-                    vm.updateTask(task.id, title, repeatRule, repeatDays, listName, priority, notes, subtasks)
+                onSave = { draft ->
+                    vm.updateTask(task.id, draft)
                     editingTask = null
                 },
                 onDelete = {
@@ -202,7 +213,7 @@ fun DayShiftRoot(
 private fun TodayScreen(
     vm: MainViewModel,
     onOpenSettings: () -> Unit,
-    onAddTask: () -> Unit,
+    onAddTask: (DayPart) -> Unit,
     onEditTask: (TaskItem) -> Unit,
     onCreateCounter: () -> Unit,
     onEditCounter: (CounterItem) -> Unit,
@@ -210,12 +221,14 @@ private fun TodayScreen(
 ) {
     val snap = vm.snapshot
     var expandedCounters by remember { mutableStateOf(setOf<String>()) }
+    // Groups with nothing left to do start folded; a tap flips a group from its default, per day
+    var flippedGroups by remember(snap?.logicalDate) { mutableStateOf(setOf<DayPart>()) }
 
     Scaffold(
         containerColor = DSColors.Bg,
         floatingActionButton = {
             FloatingActionButton(
-                onClick = onAddTask,
+                onClick = { onAddTask(DayPart.ANYTIME) },
                 containerColor = DSColors.Accent,
                 contentColor = DSColors.Bg,
                 shape = RoundedCornerShape(16.dp),
@@ -369,22 +382,57 @@ private fun TodayScreen(
                 }
 
                 item {
-                    SectionCard(
-                        title = "Tasks",
-                        subtitle = buildString {
-                            append("Day ends at ${snap.settings.dayStartHour}:00 AM")
-                            if (snap.upcomingCount > 0) append(" · ${snap.upcomingCount} scheduled for later")
-                        },
-                        tasks = snap.tasks,
-                        containerColor = DSColors.Card,
-                        borderColor = DSColors.Border,
-                        accentColor = DSColors.Accent,
-                        emptyText = "No tasks yet — tap + to add one",
-                        onAdd = onAddTask,
-                        onToggle = { vm.toggleTask(it) },
-                        onToggleSubtask = { task, sub -> vm.toggleSubtask(task, sub) },
-                        onEdit = onEditTask,
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Tasks", color = DSColors.Muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            buildString {
+                                append("  ·  day ends ${snap.settings.dayStartHour}:00 AM")
+                                if (snap.upcomingCount > 0) append(" · ${snap.upcomingCount} later")
+                            },
+                            color = DSColors.Muted,
+                            fontSize = 11.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+
+                val groups = groupTasks(snap.tasks)
+                if (groups.isEmpty()) {
+                    item {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = DSColors.Card),
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, DSColors.Border),
+                        ) {
+                            Text(
+                                "No tasks yet — tap + to add one",
+                                color = DSColors.Muted,
+                                fontSize = 13.sp,
+                                modifier = Modifier.padding(16.dp),
+                            )
+                        }
+                    }
+                }
+                groups.forEach { group ->
+                    item(key = "group_${group.part.name}") {
+                        val collapsed = group.allDone != (group.part in flippedGroups)
+                        GroupCard(
+                            group = group,
+                            snapshot = snap,
+                            collapsed = collapsed,
+                            onToggleCollapsed = {
+                                flippedGroups = if (group.part in flippedGroups) flippedGroups - group.part
+                                else flippedGroups + group.part
+                            },
+                            onAdd = { onAddTask(group.part) },
+                            onToggle = { vm.toggleTask(it) },
+                            onToggleSubtask = { task, sub -> vm.toggleSubtask(task, sub) },
+                            onEdit = onEditTask,
+                        )
+                    }
                 }
 
                 item { Spacer(Modifier.height(72.dp)) }
@@ -734,46 +782,45 @@ private fun CounterCard(
     }
 }
 
+/** One time-of-day group; tap the header to fold it. Waiting tasks don't count towards n/m. */
 @Composable
-private fun SectionCard(
-    title: String,
-    subtitle: String?,
-    tasks: List<TaskItem>,
-    containerColor: Color,
-    borderColor: Color,
-    accentColor: Color,
-    emptyText: String,
+private fun GroupCard(
+    group: TaskGroup,
+    snapshot: DaySnapshot,
+    collapsed: Boolean,
+    onToggleCollapsed: () -> Unit,
     onAdd: () -> Unit,
     onToggle: (TaskItem) -> Unit,
     onToggleSubtask: (TaskItem, Subtask) -> Unit,
     onEdit: (TaskItem) -> Unit,
 ) {
-    val doneCount = tasks.count { it.completed }
+    val accentColor = DSColors.Accent
     Card(
-        colors = CardDefaults.cardColors(containerColor = containerColor),
+        colors = CardDefaults.cardColors(containerColor = DSColors.Card),
         shape = RoundedCornerShape(18.dp),
-        border = BorderStroke(1.dp, borderColor),
+        border = BorderStroke(1.dp, DSColors.Border),
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggleCollapsed),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(title, color = DSColors.Text, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                    if (subtitle != null) {
-                        Text(subtitle, color = DSColors.Muted, fontSize = 11.sp)
-                    }
-                }
-                if (tasks.isNotEmpty()) {
-                    Text(
-                        "$doneCount/${tasks.size}",
-                        color = accentColor,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Spacer(Modifier.width(10.dp))
-                }
+                Text(
+                    "${if (collapsed) "▸" else "▾"}  ${group.part.label}",
+                    color = DSColors.Text,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    "${group.doneCount}/${group.activeCount}${if (group.allDone) " ✓" else ""}",
+                    color = if (group.allDone) DSColors.Green else accentColor,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.width(10.dp))
                 Surface(
                     color = accentColor.copy(alpha = 0.16f),
                     shape = RoundedCornerShape(8.dp),
@@ -789,18 +836,20 @@ private fun SectionCard(
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
-            if (tasks.isEmpty()) {
-                Text(emptyText, color = DSColors.Muted, fontSize = 13.sp)
-            } else {
-                val sorted = tasks.sortedWith(
-                    compareBy<TaskItem>({ it.completed }, { -it.priority }, { !it.isRecurring }, { it.sortOrder })
-                )
-                sorted.forEachIndexed { idx, task ->
+            if (!collapsed) {
+                Spacer(Modifier.height(4.dp))
+                group.tasks.forEachIndexed { idx, task ->
                     if (idx > 0) HorizontalDivider(color = DSColors.Border.copy(alpha = 0.6f))
                     TaskRow(
                         task = task,
                         accentColor = accentColor,
+                        doneTime = if (task.completed) {
+                            DayShiftJson.doneTimeOnDay(task.completedAt, snapshot.logicalDate, snapshot.settings)
+                        } else {
+                            null
+                        },
+                        waitingLabel = task.availableOn?.takeIf { task.isWaiting }
+                            ?.let { DayShiftJson.formatReadyOn(it, snapshot.logicalDate) },
                         onToggle = { onToggle(task) },
                         onToggleSubtask = { onToggleSubtask(task, it) },
                         onEdit = { onEdit(task) },
@@ -815,6 +864,8 @@ private fun SectionCard(
 private fun TaskRow(
     task: TaskItem,
     accentColor: Color,
+    doneTime: String?,
+    waitingLabel: String?,
     onToggle: () -> Unit,
     onToggleSubtask: (Subtask) -> Unit,
     onEdit: () -> Unit,
@@ -824,6 +875,7 @@ private fun TaskRow(
         task.priority == 3 -> DSColors.Red
         task.priority == 2 -> DSColors.Amber
         task.priority == 1 -> DSColors.Accent
+        task.isWaiting -> DSColors.Border
         else -> DSColors.Muted
     }
     // Subtasks are open while the task is open; a done task folds them (tap the n/m chip to show).
@@ -854,10 +906,18 @@ private fun TaskRow(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = task.title,
-                    color = if (task.completed) DSColors.Muted else DSColors.Text,
+                    color = if (task.completed || task.isWaiting) DSColors.Muted else DSColors.Text,
                     fontSize = 15.sp,
                     textDecoration = if (task.completed) TextDecoration.LineThrough else TextDecoration.None,
                 )
+                if (waitingLabel != null || doneTime != null) {
+                    Text(
+                        text = waitingLabel?.let { "⏳ $it" } ?: "✓ done $doneTime",
+                        color = if (waitingLabel != null) DSColors.Amber else accentColor,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
                 if (task.listName.isNotBlank() || task.notes.isNotBlank()) {
                     val meta = buildString {
                         if (task.listName.isNotBlank()) append(task.listName)
@@ -963,6 +1023,33 @@ private fun TaskProgress(task: TaskItem) {
             StatPill("Best", task.bestStreak.toString(), Modifier.weight(1f))
             StatPill("Done", "${task.totalDone}×", Modifier.weight(1f))
         }
+        if (task.hasLimits) {
+            val rules = listOfNotNull(
+                task.minGapDays.takeIf { it > 0 }?.let { "at most every $it day${if (it == 1) "" else "s"}" },
+                task.maxPerWeek.takeIf { it > 0 }?.let { "max $it× in 7 days" },
+            )
+            Text(rules.joinToString(", ").replaceFirstChar { it.uppercase() }, color = DSColors.Amber, fontSize = 12.sp)
+        }
+        if (task.usualTime != null) {
+            Text(
+                "Usually done around ${task.usualTime} (from ${task.usualTimeSamples} day${if (task.usualTimeSamples == 1) "" else "s"})",
+                color = DSColors.Text,
+                fontSize = 12.sp,
+            )
+        }
+        if (task.doneLog.isNotEmpty()) {
+            Text(
+                "Done: " + task.doneLog.joinToString(" · ") { e ->
+                    val day = runCatching {
+                        java.time.LocalDate.parse(e.date)
+                            .format(java.time.format.DateTimeFormatter.ofPattern("EEE d", java.util.Locale.US))
+                    }.getOrDefault(e.date)
+                    if (e.time != null) "$day ${e.time}" else "$day (ticked later)"
+                },
+                color = DSColors.Muted,
+                fontSize = 11.sp,
+            )
+        }
         if (task.recent.isNotEmpty()) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1006,8 +1093,9 @@ private fun StatPill(label: String, value: String, modifier: Modifier = Modifier
 private fun TaskEditorDialog(
     existing: TaskItem?,
     defaultRepeatRule: String,
+    defaultTimeOfDay: String,
     onDismiss: () -> Unit,
-    onSave: (title: String, repeatRule: String, repeatDays: List<Int>, listName: String, priority: Int, notes: String, subtasks: List<Subtask>) -> Unit,
+    onSave: (TaskDraft) -> Unit,
     onDelete: (() -> Unit)?,
 ) {
     var title by remember { mutableStateOf(existing?.title ?: "") }
@@ -1018,6 +1106,9 @@ private fun TaskEditorDialog(
     var listName by remember { mutableStateOf(existing?.listName ?: "") }
     var priority by remember { mutableIntStateOf(existing?.priority ?: 0) }
     var notes by remember { mutableStateOf(existing?.notes ?: "") }
+    var timeOfDay by remember { mutableStateOf(existing?.timeOfDay ?: defaultTimeOfDay) }
+    var minGapDays by remember { mutableIntStateOf(existing?.minGapDays ?: 0) }
+    var maxPerWeek by remember { mutableIntStateOf(existing?.maxPerWeek ?: 0) }
     // New subtasks have an empty id; the server assigns one
     val subtasks = remember { mutableStateListOf<Subtask>().apply { addAll(existing?.subtasks.orEmpty()) } }
 
@@ -1064,6 +1155,33 @@ private fun TaskEditorDialog(
                                 modifier = Modifier.weight(1f),
                             )
                         }
+                    }
+                }
+                if (repeatRule != "none") {
+                    Text("Limits (for things you can do, not must)", color = DSColors.Muted, fontSize = 12.sp)
+                    LimitStepper(
+                        label = "Min days between",
+                        value = minGapDays,
+                        max = 30,
+                        onChange = { minGapDays = it },
+                    )
+                    LimitStepper(
+                        label = "Max times in 7 days",
+                        value = maxPerWeek,
+                        max = 7,
+                        onChange = { maxPerWeek = it },
+                    )
+                }
+                Text("Time of day", color = DSColors.Muted, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    listOf(DayPart.ANYTIME, DayPart.MORNING, DayPart.DAY, DayPart.EVENING).forEach { part ->
+                        TogglePill(
+                            part.label,
+                            timeOfDay == part.key,
+                            DSColors.Sleep,
+                            { timeOfDay = part.key },
+                            Modifier.weight(1f),
+                        )
                     }
                 }
                 Text("Subtasks", color = DSColors.Muted, fontSize = 12.sp)
@@ -1113,8 +1231,18 @@ private fun TaskEditorDialog(
             Button(
                 onClick = {
                     onSave(
-                        title, repeatRule, repeatDays.sorted(), listName, priority, notes,
-                        subtasks.filter { it.title.isNotBlank() },
+                        TaskDraft(
+                            title = title,
+                            repeatRule = repeatRule,
+                            repeatDays = repeatDays.sorted(),
+                            listName = listName,
+                            priority = priority,
+                            notes = notes,
+                            subtasks = subtasks.filter { it.title.isNotBlank() },
+                            timeOfDay = timeOfDay,
+                            minGapDays = if (repeatRule == "none") 0 else minGapDays,
+                            maxPerWeek = if (repeatRule == "none") 0 else maxPerWeek,
+                        )
                     )
                 },
                 enabled = title.isNotBlank(),
@@ -1241,6 +1369,28 @@ private fun CounterEditorDialog(
             }
         },
     )
+}
+
+/** "Label   − n +" with 0 shown as "off". */
+@Composable
+private fun LimitStepper(label: String, value: Int, max: Int, onChange: (Int) -> Unit) {
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, color = DSColors.Text, fontSize = 13.sp, modifier = Modifier.weight(1f))
+        TextButton(onClick = { onChange((value - 1).coerceAtLeast(0)) }, enabled = value > 0) {
+            Text("−", fontSize = 18.sp)
+        }
+        Text(
+            if (value == 0) "off" else value.toString(),
+            color = if (value == 0) DSColors.Muted else DSColors.Amber,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.width(32.dp),
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+        )
+        TextButton(onClick = { onChange((value + 1).coerceAtMost(max)) }, enabled = value < max) {
+            Text("+", fontSize = 18.sp)
+        }
+    }
 }
 
 @Composable

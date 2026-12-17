@@ -20,6 +20,44 @@ data class Subtask(
     val done: Boolean = false,
 )
 
+/** One time a task was done: [time] is local HH:mm, or null when it was ticked on another day
+ *  (back-filled or imported), so its real time isn't known. */
+data class DoneLogEntry(val date: String, val time: String?)
+
+/** Where a task sits in the day. [key] is the server's time_of_day; ANYTIME ("") isn't tied to a time. */
+enum class DayPart(val key: String, val label: String) {
+    MORNING("morning", "Morning"),
+    DAY("day", "Day"),
+    EVENING("evening", "Evening"),
+    ANYTIME("", "Anytime");
+
+    companion object {
+        fun of(key: String): DayPart = entries.firstOrNull { it.key == key } ?: ANYTIME
+    }
+}
+
+/** Tasks of one time of day, in display order: open, then waiting (not allowed yet), then done. */
+data class TaskGroup(val part: DayPart, val tasks: List<TaskItem>) {
+    val doneCount: Int get() = tasks.count { it.completed }
+    /** Tasks that can be done on the shown day (waiting ones don't count). */
+    val activeCount: Int get() = tasks.count { !it.isWaiting }
+    /** Nothing left to do in this group: it starts folded. */
+    val allDone: Boolean get() = tasks.none { !it.completed && !it.isWaiting }
+}
+
+fun groupTasks(tasks: List<TaskItem>): List<TaskGroup> {
+    val order = compareBy<TaskItem>(
+        { if (it.completed) 2 else if (it.isWaiting) 1 else 0 },
+        { -it.priority },
+        { !it.isRecurring },
+        { it.sortOrder },
+    )
+    return DayPart.entries.mapNotNull { part ->
+        val inPart = tasks.filter { DayPart.of(it.timeOfDay) == part }
+        if (inPart.isEmpty()) null else TaskGroup(part, inPart.sortedWith(order))
+    }
+}
+
 data class TaskItem(
     val id: String,
     val title: String,
@@ -28,6 +66,18 @@ data class TaskItem(
     val repeatDays: List<Int> = emptyList(), // ISO 1=Mon..7=Sun
     val listName: String = "",
     val priority: Int = 0, // 0..3
+    val timeOfDay: String = "", // DayPart.key: "", "morning", "day", "evening"
+    /** Limits (recurring only, 0 = off): days that must pass since it was last done,
+     *  and at most this many times in any 7 days. */
+    val minGapDays: Int = 0,
+    val maxPerWeek: Int = 0,
+    /** False while a limit doesn't allow it yet on the shown day; [availableOn] says from when. */
+    val available: Boolean = true,
+    val availableOn: String? = null,
+    /** Median local time it gets done (HH:mm), from [usualTimeSamples] days. */
+    val usualTime: String? = null,
+    val usualTimeSamples: Int = 0,
+    val doneLog: List<DoneLogEntry> = emptyList(),
     val notes: String = "",
     val dueDate: String? = null,
     val sortOrder: Int = 0,
@@ -41,6 +91,9 @@ data class TaskItem(
     val subtasks: List<Subtask> = emptyList(),
 ) {
     val subtasksDone: Int get() = subtasks.count { it.done }
+    val hasLimits: Boolean get() = minGapDays > 0 || maxPerWeek > 0
+    /** Not done and not allowed yet on the shown day. */
+    val isWaiting: Boolean get() = !available && !completed
 
     /** Local mirror of the server rule: checking the last open subtask completes the task,
      *  unchecking one of a fully checked list reopens it. */
@@ -57,6 +110,20 @@ data class TaskItem(
         return copy(subtasks = next, completed = nextCompleted)
     }
 }
+
+/** What the task editor produces; the server fills in the rest. */
+data class TaskDraft(
+    val title: String,
+    val repeatRule: String,
+    val repeatDays: List<Int>,
+    val listName: String,
+    val priority: Int,
+    val notes: String,
+    val subtasks: List<Subtask>,
+    val timeOfDay: String = "",
+    val minGapDays: Int = 0,
+    val maxPerWeek: Int = 0,
+)
 
 data class CounterEntry(
     val id: String,
@@ -130,6 +197,14 @@ object DayShiftJson {
                 if (d in 1..7) repeatDays.add(d)
             }
         }
+        val logArr = obj.optJSONArray("done_log") ?: JSONArray()
+        val doneLog = (0 until logArr.length()).map { i ->
+            val e = logArr.getJSONObject(i)
+            DoneLogEntry(
+                date = e.optString("date", ""),
+                time = e.optString("time", "").takeIf { it.isNotEmpty() && !e.isNull("time") },
+            )
+        }
         val subArr = obj.optJSONArray("subtasks") ?: JSONArray()
         val subtasks = (0 until subArr.length()).map { i ->
             val s = subArr.getJSONObject(i)
@@ -143,6 +218,14 @@ object DayShiftJson {
             repeatDays = repeatDays,
             listName = obj.optString("list_name", ""),
             priority = obj.optInt("priority", 0).coerceIn(0, 3),
+            timeOfDay = obj.optString("time_of_day", ""),
+            minGapDays = obj.optInt("min_gap_days", 0),
+            maxPerWeek = obj.optInt("max_per_week", 0),
+            available = obj.optBoolean("available", true),
+            availableOn = obj.optString("available_on", "").takeIf { it.isNotEmpty() && !obj.isNull("available_on") },
+            usualTime = obj.optString("usual_time", "").takeIf { it.isNotEmpty() && !obj.isNull("usual_time") },
+            usualTimeSamples = obj.optInt("usual_time_samples", 0),
+            doneLog = doneLog,
             notes = obj.optString("notes", ""),
             dueDate = obj.optString("due_date", "").takeIf { it.isNotEmpty() && !obj.isNull("due_date") },
             sortOrder = obj.optInt("sort_order", 0),
@@ -272,6 +355,18 @@ object DayShiftJson {
             o.put("repeat_days", rArr)
             o.put("list_name", t.listName)
             o.put("priority", t.priority)
+            o.put("time_of_day", t.timeOfDay)
+            o.put("min_gap_days", t.minGapDays)
+            o.put("max_per_week", t.maxPerWeek)
+            o.put("available", t.available)
+            if (t.availableOn != null) o.put("available_on", t.availableOn)
+            if (t.usualTime != null) o.put("usual_time", t.usualTime)
+            o.put("usual_time_samples", t.usualTimeSamples)
+            val logArr = JSONArray()
+            t.doneLog.forEach { e ->
+                logArr.put(JSONObject().put("date", e.date).put("time", e.time ?: JSONObject.NULL))
+            }
+            o.put("done_log", logArr)
             o.put("notes", t.notes)
             if (t.dueDate != null) o.put("due_date", t.dueDate)
             o.put("sort_order", t.sortOrder)
@@ -297,6 +392,31 @@ object DayShiftJson {
         val d = LocalDate.parse(dateStr)
         d.format(DateTimeFormatter.ofPattern("EEE, MMM d", Locale.US))
     }.getOrDefault(dateStr)
+
+    /** "Ready tomorrow", "Ready Sat" (within a week) or "Ready Dec 28", seen from [shownDate]. */
+    fun formatReadyOn(availableOn: String, shownDate: String): String = runCatching {
+        val on = LocalDate.parse(availableOn)
+        val days = java.time.temporal.ChronoUnit.DAYS.between(LocalDate.parse(shownDate), on)
+        when {
+            days <= 0 -> "Ready"
+            days == 1L -> "Ready tomorrow"
+            days < 7 -> "Ready " + on.format(DateTimeFormatter.ofPattern("EEE", Locale.US))
+            else -> "Ready " + on.format(DateTimeFormatter.ofPattern("MMM d", Locale.US))
+        }
+    }.getOrDefault("Ready $availableOn")
+
+    /** Local HH:mm the task was ticked done, if that happened on [logicalDate] itself (between
+     *  its day start and the next one); null for back-filled or forward ticks. */
+    fun doneTimeOnDay(completedAt: String?, logicalDate: String, settings: AppSettings): String? {
+        if (completedAt.isNullOrBlank()) return null
+        return runCatching {
+            val zone = runCatching { ZoneId.of(settings.timezone) }.getOrDefault(ZoneId.systemDefault())
+            val at = Instant.parse(completedAt).atZone(zone)
+            val dayStart = LocalDate.parse(logicalDate).atTime(settings.dayStartHour, 0).atZone(zone)
+            if (at.isBefore(dayStart) || !at.isBefore(dayStart.plusDays(1))) null
+            else at.format(DateTimeFormatter.ofPattern("HH:mm", Locale.US))
+        }.getOrNull()
+    }
 
     /** Formats an ISO8601 UTC timestamp into local HH:mm. */
     fun formatLocalTime(isoUtc: String, tzName: String): String = runCatching {

@@ -109,6 +109,10 @@ def main() -> None:
     p_add.add_argument("--priority", type=int, default=0, choices=[0, 1, 2, 3])
     p_add.add_argument("--due", dest="due_date", help="Logical date YYYY-MM-DD")
     p_add.add_argument("--notes", default="")
+    p_add.add_argument("--time", choices=["anytime", "morning", "day", "evening"], default="anytime",
+                       help="Time-of-day group")
+    p_add.add_argument("--min-gap", type=int, default=0, help="Recurring: days that must pass since last done")
+    p_add.add_argument("--max-week", type=int, default=0, help="Recurring: at most this many times in 7 days")
 
     p_edit = sub.add_parser("edit-task", help="Edit a task")
     p_edit.add_argument("id")
@@ -121,6 +125,9 @@ def main() -> None:
     p_edit.add_argument("--due", dest="due_date")
     p_edit.add_argument("--notes")
     p_edit.add_argument("--archive", action="store_true")
+    p_edit.add_argument("--time", choices=["anytime", "morning", "day", "evening"], help="Time-of-day group")
+    p_edit.add_argument("--min-gap", type=int, help="Recurring: days that must pass since last done (0 = off)")
+    p_edit.add_argument("--max-week", type=int, help="Recurring: at most this many times in 7 days (0 = off)")
 
     p_toggle = sub.add_parser("toggle", help="Toggle task completion")
     p_toggle.add_argument("id")
@@ -192,6 +199,9 @@ def main() -> None:
             "due_date": args.due_date,
             "notes": args.notes,
             "subtasks": args.subtask,
+            "time_of_day": args.time,
+            "min_gap_days": args.min_gap,
+            "max_per_week": args.max_week,
         }
         if args.days:
             body["repeat_days"] = parse_csv_ints(args.days)
@@ -216,6 +226,12 @@ def main() -> None:
             patch["notes"] = args.notes
         if args.archive:
             patch["archived"] = True
+        if args.time is not None:
+            patch["time_of_day"] = args.time
+        if args.min_gap is not None:
+            patch["min_gap_days"] = args.min_gap
+        if args.max_week is not None:
+            patch["max_per_week"] = args.max_week
         res = api_call("PATCH", f"/api/tasks/{args.id}", patch)
     elif args.cmd == "toggle":
         body = {}

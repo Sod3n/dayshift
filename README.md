@@ -4,10 +4,11 @@ Personal Android tasks with checklists and streaks, plus general daily numeric c
 
 - **No midnight cutoff:** At 2:30 AM it is still your current day—bedtime tasks stay active and late-night counter entries (calories, water, protein, etc.) log to the right day until 6:00 AM.
 - **General numeric counters:** Create any daily counter with custom unit, target, direction (`min` goal or `max` limit), quick-add buttons, entry log, and home-screen widget pinning.
-- **Flexible tasks:** one list with one-off / daily / weekly-by-weekday recurrence, lists/tags, and priority levels.
+- **Flexible tasks:** one-off / daily / weekly-by-weekday recurrence, lists/tags, and priority levels, grouped by time of day (Morning, Day, Evening, or Anytime); a group with nothing left to do folds away.
+- **Limits for things you can do, not must:** at least N days between times and at most N times in 7 days (e.g. every 2–3 days, max 3 a week); until then the task shows when it's ready.
 - **Subtasks:** checklist items you can tick one by one (per day for recurring tasks); ticking the last one completes the task.
-- **Progress:** current streak, best streak, total completions and the last 28 days for every recurring task.
-- **Interactive Android home-screen widget:** Scrollable checklist with 1-tap check-off (subtasks too), a row per pinned counter (up to 4) with its progress bar, quick-add and log buttons, and automatic refresh at your rollover hour.
+- **Progress:** current streak, best streak, total completions and the last 28 days for every recurring task, plus when you tick it: the usual time of day and a log of the last few times.
+- **Interactive Android home-screen widget:** Scrollable checklist grouped by time of day with 1-tap check-off (subtasks too), ‹ › to tick yesterday or tomorrow (back to today after 5 minutes), a row per pinned counter (up to 4) with its progress bar, quick-add and log buttons, and automatic refresh at your rollover hour.
 - **In-app GitHub Releases auto-updater:** Pull new versions right inside the app with signature verification.
 - **Clean REST API + CLI:** Zero-dependency Python + SQLite backend (`server/app.py`) so both the Android app and AI agents/scripts can read and edit tasks and counters.
 
@@ -40,6 +41,8 @@ All `/api/*` endpoints require `Authorization: Bearer <DAYSHIFT_TOKEN>`:
 
 - `GET /api/today[?date=YYYY-MM-DD]` — full logical day snapshot (tasks, counters, settings, next reset time)
 - `GET/POST /api/tasks`, `GET/PATCH/DELETE /api/tasks/{id}`, `POST /api/tasks/{id}/toggle`
+  - task fields (API v4): `time_of_day` (`anytime`/`morning`/`day`/`evening`), `min_gap_days` 0..30 and `max_per_week` 0..7 (0 = off);
+    read-only `available`, `available_on`, `usual_time`, `usual_time_samples`, `done_log`
   - tasks carry `subtasks` (`[{id, title, done}]`), `streak`, `best_streak`, `total_done` and `recent` (last 28 days: `1` done, `0` missed, `-` not scheduled)
   - create/`PATCH` with `"subtasks": ["title", {"id": "…", "title": "…"}]` to set the whole checklist (known ids keep their checks)
 - `POST /api/tasks/{id}/subtasks`, `PATCH/DELETE /api/subtasks/{id}`, `POST /api/subtasks/{id}/toggle` (`{"date"?, "done"?}`)

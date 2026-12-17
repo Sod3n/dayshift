@@ -57,55 +57,29 @@ class ApiClient(
         DayShiftJson.parseDaySnapshot(getTodayRaw(date))
 
     // Tasks
-    fun createTask(
-        title: String,
-        repeatRule: String,
-        repeatDays: List<Int> = emptyList(),
-        listName: String = "",
-        priority: Int = 0,
-        notes: String = "",
-        dueDate: String? = null,
-        subtasks: List<Subtask> = emptyList(),
-    ): TaskItem {
-        val body = JSONObject().apply {
-            put("title", title)
-            put("repeat_rule", repeatRule)
-            if (repeatRule == "weekly") {
-                val arr = JSONArray()
-                repeatDays.forEach { arr.put(it) }
-                put("repeat_days", arr)
-            }
-            put("list_name", listName)
-            put("priority", priority)
-            put("notes", notes)
-            if (!dueDate.isNullOrBlank() && repeatRule == "none") put("due_date", dueDate)
-            put("subtasks", subtasksJson(subtasks))
+    fun createTask(draft: TaskDraft, dueDate: String? = null): TaskItem {
+        val body = taskJson(draft).apply {
+            if (!dueDate.isNullOrBlank() && draft.repeatRule == "none") put("due_date", dueDate)
         }
         return DayShiftJson.parseTask(JSONObject(request("POST", "/api/tasks", body)))
     }
 
-    fun updateTask(
-        id: String,
-        title: String,
-        repeatRule: String,
-        repeatDays: List<Int>,
-        listName: String,
-        priority: Int,
-        notes: String,
-        subtasks: List<Subtask>,
-    ): TaskItem {
-        val body = JSONObject().apply {
-            put("title", title)
-            put("repeat_rule", repeatRule)
-            val arr = JSONArray()
-            repeatDays.forEach { arr.put(it) }
-            put("repeat_days", arr)
-            put("list_name", listName)
-            put("priority", priority)
-            put("notes", notes)
-            put("subtasks", subtasksJson(subtasks))
-        }
-        return DayShiftJson.parseTask(JSONObject(request("PATCH", "/api/tasks/$id", body)))
+    fun updateTask(id: String, draft: TaskDraft): TaskItem =
+        DayShiftJson.parseTask(JSONObject(request("PATCH", "/api/tasks/$id", taskJson(draft))))
+
+    private fun taskJson(draft: TaskDraft): JSONObject = JSONObject().apply {
+        put("title", draft.title)
+        put("repeat_rule", draft.repeatRule)
+        val arr = JSONArray()
+        if (draft.repeatRule == "weekly") draft.repeatDays.forEach { arr.put(it) }
+        put("repeat_days", arr)
+        put("list_name", draft.listName)
+        put("priority", draft.priority)
+        put("notes", draft.notes)
+        put("time_of_day", draft.timeOfDay)
+        put("min_gap_days", draft.minGapDays)
+        put("max_per_week", draft.maxPerWeek)
+        put("subtasks", subtasksJson(draft.subtasks))
     }
 
     /** Subtasks with an empty id are new; the server keeps ids (and their checks) of the others. */

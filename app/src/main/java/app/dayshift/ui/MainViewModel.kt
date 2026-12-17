@@ -12,6 +12,7 @@ import app.dayshift.data.DayShiftJson
 import app.dayshift.data.DaySnapshot
 import app.dayshift.data.LocalStore
 import app.dayshift.data.Subtask
+import app.dayshift.data.TaskDraft
 import app.dayshift.data.TaskItem
 import app.dayshift.update.AppInstall
 import app.dayshift.update.AppUpdate
@@ -169,67 +170,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun createTask(
-        title: String,
-        repeatRule: String,
-        repeatDays: List<Int>,
-        listName: String,
-        priority: Int,
-        notes: String,
-        subtasks: List<Subtask>,
-    ) {
-        if (title.isBlank()) return
-        val due = if (repeatRule == "none" && selectedDate != null) selectedDate else null
+    fun createTask(draft: TaskDraft) {
+        if (draft.title.isBlank()) return
+        val due = if (draft.repeatRule == "none" && selectedDate != null) selectedDate else null
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
-                runCatching {
-                    api().createTask(
-                        title = title.trim(),
-                        repeatRule = repeatRule,
-                        repeatDays = repeatDays,
-                        listName = listName.trim(),
-                        priority = priority,
-                        notes = notes.trim(),
-                        dueDate = due,
-                        subtasks = subtasks,
-                    )
-                }
+                runCatching { api().createTask(draft.trimmed(), dueDate = due) }
             }
             res.onSuccess { refresh(selectedDate) }
                 .onFailure { err -> errorMessage = err.message ?: "Failed to create task" }
         }
     }
 
-    fun updateTask(
-        id: String,
-        title: String,
-        repeatRule: String,
-        repeatDays: List<Int>,
-        listName: String,
-        priority: Int,
-        notes: String,
-        subtasks: List<Subtask>,
-    ) {
-        if (title.isBlank()) return
+    fun updateTask(id: String, draft: TaskDraft) {
+        if (draft.title.isBlank()) return
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
-                runCatching {
-                    api().updateTask(
-                        id = id,
-                        title = title.trim(),
-                        repeatRule = repeatRule,
-                        repeatDays = repeatDays,
-                        listName = listName.trim(),
-                        priority = priority,
-                        notes = notes.trim(),
-                        subtasks = subtasks,
-                    )
-                }
+                runCatching { api().updateTask(id, draft.trimmed()) }
             }
             res.onSuccess { refresh(selectedDate) }
                 .onFailure { err -> errorMessage = err.message ?: "Failed to edit task" }
         }
     }
+
+    private fun TaskDraft.trimmed() = copy(title = title.trim(), listName = listName.trim(), notes = notes.trim())
 
     fun deleteTask(id: String) {
         viewModelScope.launch {

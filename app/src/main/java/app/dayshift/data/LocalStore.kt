@@ -2,6 +2,7 @@ package app.dayshift.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import java.time.LocalDate
 
 class LocalStore(context: Context) {
     private val prefs: SharedPreferences =
@@ -38,39 +39,86 @@ class LocalStore(context: Context) {
         return runCatching { DayShiftJson.parseDaySnapshot(raw) }.getOrNull()
     }
 
-    fun optimisticallyToggleTask(taskId: String): DaySnapshot? {
-        val snap = loadCachedToday() ?: return null
-        val updatedTasks = snap.tasks.map { t ->
-            if (t.id == taskId) t.copy(completed = !t.completed) else t
+    // --- The widget's shown day: today, or yesterday/tomorrow for ticking a day late or early.
+
+    /** -1, 0 or +1 days from today. Falls back to today [WIDGET_DAY_RESET_MS] after the last
+     *  tap on the widget, so a forgotten "yesterday" doesn't take the next tick. */
+    fun widgetDayOffset(nowMs: Long = System.currentTimeMillis()): Int {
+        val offset = prefs.getInt(KEY_WIDGET_OFFSET, 0)
+        if (offset == 0) return 0
+        val setAt = prefs.getLong(KEY_WIDGET_OFFSET_AT, 0L)
+        return if (nowMs - setAt > WIDGET_DAY_RESET_MS) 0 else offset
+    }
+
+    /** Sets the shown day and restarts the fall-back-to-today countdown. */
+    fun setWidgetDayOffset(offset: Int, nowMs: Long = System.currentTimeMillis()) {
+        prefs.edit()
+            .putInt(KEY_WIDGET_OFFSET, offset.coerceIn(-1, 1))
+            .putLong(KEY_WIDGET_OFFSET_AT, nowMs)
+            .apply()
+    }
+
+    /** The logical date the widget shows, or null before the first sync. */
+    fun widgetDate(): String? {
+        val today = loadCachedToday() ?: return null
+        val offset = widgetDayOffset()
+        if (offset == 0) return today.logicalDate
+        return runCatching { LocalDate.parse(today.logicalDate).plusDays(offset.toLong()).toString() }.getOrNull()
+    }
+
+    fun saveWidgetDayRaw(rawJson: String) {
+        prefs.edit().putString(KEY_WIDGET_DAY_JSON, rawJson).apply()
+    }
+
+    /** The snapshot of the widget's shown day; null while another day is still loading. */
+    fun loadWidgetSnapshot(): DaySnapshot? {
+        if (widgetDayOffset() == 0) return loadCachedToday()
+        val want = widgetDate() ?: return null
+        val raw = prefs.getString(KEY_WIDGET_DAY_JSON, null) ?: return null
+        return runCatching { DayShiftJson.parseDaySnapshot(raw) }.getOrNull()?.takeIf { it.logicalDate == want }
+    }
+
+    /** Applies [change] to the widget's shown day (today's cache or the other day's). */
+    private fun updateWidgetSnapshot(change: (DaySnapshot) -> DaySnapshot): DaySnapshot? {
+        if (widgetDayOffset() == 0) {
+            val snap = loadCachedToday() ?: return null
+            return change(snap).also { saveTodaySnapshot(it) }
         }
-        val next = snap.copy(tasks = updatedTasks)
-        saveTodaySnapshot(next)
-        return next
+        val snap = loadWidgetSnapshot() ?: return null
+        return change(snap).also { saveWidgetDayRaw(DayShiftJson.toJson(it)) }
     }
 
-    fun optimisticallyToggleSubtask(taskId: String, subtaskId: String): DaySnapshot? {
-        val snap = loadCachedToday() ?: return null
-        val next = snap.copy(tasks = snap.tasks.map { t -> if (t.id == taskId) t.withSubtaskToggled(subtaskId) else t })
-        saveTodaySnapshot(next)
-        return next
+    /** Groups the user folded or unfolded by hand on the widget, as "date|PART" keys. */
+    fun widgetFlippedGroups(): Set<String> = prefs.getStringSet(KEY_WIDGET_FLIPPED, emptySet()).orEmpty()
+
+    fun flipWidgetGroup(date: String, part: String) {
+        val key = "$date|$part"
+        // Keep only the last few days' keys
+        val oldest = runCatching { LocalDate.parse(date).minusDays(2).toString() }.getOrDefault("")
+        val kept = widgetFlippedGroups().filter { it.substringBefore('|') >= oldest }.toMutableSet()
+        if (!kept.add(key)) kept.remove(key)
+        prefs.edit().putStringSet(KEY_WIDGET_FLIPPED, kept).apply()
     }
 
-    fun optimisticallyAddCounterEntry(counterId: String, amount: Int): DaySnapshot? {
-        val snap = loadCachedToday() ?: return null
-        val updatedCounters = snap.counters.map { c ->
-            if (c.id == counterId) {
-                val newTotal = c.total + amount
-                c.copy(
-                    total = newTotal,
-                    remaining = if (c.target > 0) c.target - newTotal else 0,
-                )
-            } else {
-                c
+    fun optimisticallyToggleTask(taskId: String): DaySnapshot? = updateWidgetSnapshot { snap ->
+        snap.copy(tasks = snap.tasks.map { t -> if (t.id == taskId) t.copy(completed = !t.completed) else t })
+    }
+
+    fun optimisticallyToggleSubtask(taskId: String, subtaskId: String): DaySnapshot? = updateWidgetSnapshot { snap ->
+        snap.copy(tasks = snap.tasks.map { t -> if (t.id == taskId) t.withSubtaskToggled(subtaskId) else t })
+    }
+
+    fun optimisticallyAddCounterEntry(counterId: String, amount: Int): DaySnapshot? = updateWidgetSnapshot { snap ->
+        snap.copy(
+            counters = snap.counters.map { c ->
+                if (c.id == counterId) {
+                    val newTotal = c.total + amount
+                    c.copy(total = newTotal, remaining = if (c.target > 0) c.target - newTotal else 0)
+                } else {
+                    c
+                }
             }
-        }
-        val next = snap.copy(counters = updatedCounters)
-        saveTodaySnapshot(next)
-        return next
+        )
     }
 
     companion object {
@@ -79,5 +127,10 @@ class LocalStore(context: Context) {
         private const val KEY_TOKEN = "api_token"
         private const val KEY_TODAY_JSON = "today_snapshot_json"
         private const val KEY_TODAY_UPDATED = "today_snapshot_updated_ms"
+        private const val KEY_WIDGET_OFFSET = "widget_day_offset"
+        private const val KEY_WIDGET_OFFSET_AT = "widget_day_offset_at_ms"
+        private const val KEY_WIDGET_DAY_JSON = "widget_day_snapshot_json"
+        private const val KEY_WIDGET_FLIPPED = "widget_flipped_groups"
+        const val WIDGET_DAY_RESET_MS = 5 * 60 * 1000L
     }
 }

@@ -78,7 +78,7 @@ class DayShiftApiTests(unittest.TestCase):
         status, body = self._req("GET", "/health", auth=False)
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
-        self.assertEqual(body["api_version"], 3)
+        self.assertEqual(body["api_version"], 4)
 
         status, _ = self._req("GET", "/api/today", auth=False)
         self.assertEqual(status, 401)
@@ -240,6 +240,91 @@ class DayShiftApiTests(unittest.TestCase):
         _, oneoff = self._req("POST", "/api/tasks", {"title": "Once"})
         status, _ = self._req("POST", f"/api/tasks/{oneoff['id']}/history", {"done": ["2026-12-01"]})
         self.assertEqual(status, 400)
+
+    def test_limited_task_availability_and_streak(self) -> None:
+        # Logical today is Wed 2026-12-16. At most every 2 days and 3 times in any 7 days.
+        status, task = self._req(
+            "POST",
+            "/api/tasks",
+            {"title": "Enema", "repeat_rule": "daily", "min_gap_days": 2, "max_per_week": 3, "time_of_day": "anytime"},
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual((task["time_of_day"], task["min_gap_days"], task["max_per_week"]), ("", 2, 3))
+        self._req("POST", f"/api/tasks/{task['id']}/history", {"done": ["2026-12-14"]})
+
+        _, wed = self._req("GET", f"/api/tasks/{task['id']}")
+        self.assertTrue(wed["available"])
+        self.assertIsNone(wed["available_on"])
+        self._req("POST", f"/api/tasks/{task['id']}/toggle")
+
+        # Thu: only 1 day since Wed -> waits until Fri; it is still listed so the app can say when
+        _, thu = self._req("GET", "/api/today?date=2026-12-17")
+        thu_task = next(t for t in thu["tasks"] if t["id"] == task["id"])
+        self.assertFalse(thu_task["available"])
+        self.assertEqual(thu_task["available_on"], "2026-12-18")
+
+        # Done Mon, Wed, Fri: Sun is 2 days after Fri but the 4th time in 7 days -> Mon
+        self._req("POST", f"/api/tasks/{task['id']}/toggle", {"date": "2026-12-18"})
+        _, sun = self._req("GET", f"/api/tasks/{task['id']}?date=2026-12-20")
+        self.assertFalse(sun["available"])
+        self.assertEqual(sun["available_on"], "2026-12-21")
+        # Waiting days are neither done nor missed
+        self.assertEqual(sun["streak"], 3)
+        self.assertTrue(sun["recent"].endswith("-1-1-1--"), sun["recent"])
+
+        # Allowed again Mon; not done Mon (3 days after Fri) or Tue -> missed, streak broken
+        _, wed2 = self._req("GET", f"/api/tasks/{task['id']}?date=2026-12-23")
+        self.assertTrue(wed2["available"])
+        self.assertEqual(wed2["streak"], 0)
+        self.assertEqual(wed2["best_streak"], 3)
+        self.assertTrue(wed2["recent"].endswith("1--00-"), wed2["recent"])
+
+    def test_time_of_day_and_limit_validation(self) -> None:
+        status, _ = self._req("POST", "/api/tasks", {"title": "Bad", "time_of_day": "night"})
+        self.assertEqual(status, 400)
+        _, once = self._req("POST", "/api/tasks", {"title": "Once", "min_gap_days": 2, "time_of_day": "Morning"})
+        self.assertEqual((once["time_of_day"], once["min_gap_days"]), ("morning", 0))
+
+        _, daily = self._req("POST", "/api/tasks", {"title": "Teeth", "repeat_rule": "daily"})
+        self.assertEqual(daily["time_of_day"], "")
+        _, patched = self._req("PATCH", f"/api/tasks/{daily['id']}", {"time_of_day": "evening", "max_per_week": 5})
+        self.assertEqual((patched["time_of_day"], patched["max_per_week"]), ("evening", 5))
+        _, untouched = self._req("PATCH", f"/api/tasks/{daily['id']}", {"title": "Night teeth"})
+        self.assertEqual((untouched["time_of_day"], untouched["max_per_week"]), ("evening", 5))
+        status, _ = self._req("PATCH", f"/api/tasks/{daily['id']}", {"min_gap_days": 31})
+        self.assertEqual(status, 400)
+        status, _ = self._req("PATCH", f"/api/tasks/{daily['id']}", {"max_per_week": "x"})
+        self.assertEqual(status, 400)
+
+    def test_done_times_usual_time_and_log(self) -> None:
+        _, task = self._req("POST", "/api/tasks", {"title": "Stretch", "repeat_rule": "daily"})
+        tid = task["id"]
+        self.assertIsNone(task["usual_time"])
+        # Mon 14:00 and Tue 15:00 Riga, then Wed at 02:30 the next night (still Wednesday's day)
+        self.current_utc = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+        self._req("POST", f"/api/tasks/{tid}/toggle")
+        self.current_utc = datetime(2026, 12, 15, 13, 0, tzinfo=timezone.utc)
+        _, two = self._req("POST", f"/api/tasks/{tid}/toggle")
+        # Two same-day ticks aren't enough for a usual time
+        self.assertIsNone(two["usual_time"])
+        self.assertEqual(two["usual_time_samples"], 2)
+        self.current_utc = datetime(2026, 12, 17, 0, 30, tzinfo=timezone.utc)
+        self._req("POST", f"/api/tasks/{tid}/toggle")
+        # Back-filled a week ago: counted as done, but it has no real time
+        _, done = self._req("POST", f"/api/tasks/{tid}/toggle", {"date": "2026-12-10"})
+
+        # Median of 14:00, 15:00 and 02:30 (late in the day, not early) is 15:00
+        self.assertEqual(done["usual_time"], "15:00")
+        self.assertEqual(done["usual_time_samples"], 3)
+        self.assertEqual(
+            done["done_log"],
+            [
+                {"date": "2026-12-16", "time": "02:30"},
+                {"date": "2026-12-15", "time": "15:00"},
+                {"date": "2026-12-14", "time": "14:00"},
+                {"date": "2026-12-10", "time": None},
+            ],
+        )
 
     def test_v1_database_migration(self) -> None:
         mig_path = os.path.join(self.tmp.name, "legacy.db")

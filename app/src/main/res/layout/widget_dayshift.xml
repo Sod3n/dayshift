@@ -26,6 +26,33 @@
             android:textSize="15sp"
             android:textStyle="bold" />
 
+        <!-- Shown day: yesterday / today / tomorrow, to tick things a day late or early -->
+        <TextView
+            android:id="@+id/widget_btn_prev_day"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/widget_chip_bg"
+            android:paddingHorizontal="9dp"
+            android:paddingVertical="4dp"
+            android:text="‹"
+            android:textColor="@color/widget_muted"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/widget_btn_next_day"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="4dp"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/widget_chip_bg"
+            android:paddingHorizontal="9dp"
+            android:paddingVertical="4dp"
+            android:text="›"
+            android:textColor="@color/widget_muted"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
         <TextView
             android:id="@+id/widget_btn_refresh"
             android:layout_width="wrap_content"

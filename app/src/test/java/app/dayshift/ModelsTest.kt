@@ -1,8 +1,12 @@
 package app.dayshift
 
+import app.dayshift.data.AppSettings
+import app.dayshift.data.DayPart
 import app.dayshift.data.DayShiftJson
 import app.dayshift.data.Subtask
+import app.dayshift.data.TaskGroup
 import app.dayshift.data.TaskItem
+import app.dayshift.data.groupTasks
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -141,5 +145,48 @@ class ModelsTest {
         val manual = task.copy(completed = true, subtasks = listOf(Subtask("a", "x"), Subtask("b", "y")))
         assertTrue(manual.withSubtaskToggled("a").completed)
         assertEquals(task, task.withSubtaskToggled("missing"))
+    }
+
+    @Test
+    fun groupsTasksByTimeOfDayWithWaitingAndDoneLast() {
+        fun t(id: String, part: String, completed: Boolean = false, available: Boolean = true, sort: Int = 0) =
+            TaskItem(id = id, title = id, isRecurring = true, timeOfDay = part, completed = completed,
+                available = available, sortOrder = sort)
+        val groups = groupTasks(
+            listOf(
+                t("enema", "", available = false),
+                t("teeth", "evening"),
+                t("popo", "", completed = true),
+                t("tortoise", "", sort = 5),
+                t("stretch", "morning", completed = true),
+            )
+        )
+        assertEquals(listOf(DayPart.MORNING, DayPart.EVENING, DayPart.ANYTIME), groups.map { it.part })
+        val anytime = groups.last()
+        // Open first, then waiting, then done; waiting doesn't count in n/m
+        assertEquals(listOf("tortoise", "enema", "popo"), anytime.tasks.map { it.id })
+        assertEquals(1, anytime.doneCount)
+        assertEquals(2, anytime.activeCount)
+        assertFalse(anytime.allDone)
+        assertTrue(groups.first().allDone)
+        // Only waiting and done left: nothing to do, so the group folds
+        assertTrue(TaskGroup(DayPart.ANYTIME, listOf(t("e", "", available = false), t("p", "", completed = true))).allDone)
+        assertEquals(DayPart.ANYTIME, DayPart.of("nonsense"))
+    }
+
+    @Test
+    fun readyOnAndDoneTimeLabels() {
+        assertEquals("Ready tomorrow", DayShiftJson.formatReadyOn("2026-12-18", "2026-12-17"))
+        assertEquals("Ready Sat", DayShiftJson.formatReadyOn("2026-12-19", "2026-12-17"))
+        assertEquals("Ready Dec 28", DayShiftJson.formatReadyOn("2026-12-28", "2026-12-17"))
+
+        val settings = AppSettings(dayStartHour = 6, timezone = "Asia/Krasnoyarsk")
+        // 07:28Z is 14:28 in Krasnoyarsk on the 17th
+        assertEquals("14:28", DayShiftJson.doneTimeOnDay("2026-12-17T07:28:41Z", "2026-12-17", settings))
+        // 03:00 local on the 18th is still the 17th's day (before 6 AM)
+        assertEquals("03:00", DayShiftJson.doneTimeOnDay("2026-12-17T20:00:00Z", "2026-12-17", settings))
+        // Ticked on the 17th for the 16th (back-filled): no real time
+        assertEquals(null, DayShiftJson.doneTimeOnDay("2026-12-17T07:28:41Z", "2026-12-16", settings))
+        assertEquals(null, DayShiftJson.doneTimeOnDay(null, "2026-12-17", settings))
     }
 }
