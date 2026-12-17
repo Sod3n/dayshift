@@ -91,7 +91,12 @@ def parse_csv_ints(s: str) -> list[int]:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="DayShift CLI")
+    p = argparse.ArgumentParser(
+        description="DayShift CLI",
+        epilog="Tick times are ROUGH: completed_at and ticked_times say when a task was ticked in the "
+        "app, not when it was done (a shower before sleep may be ticked the next morning). Never infer "
+        "a schedule or time of day from them; time_of_day is the user's own choice.",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_today = sub.add_parser("today", help="Get today's tasks and counters")

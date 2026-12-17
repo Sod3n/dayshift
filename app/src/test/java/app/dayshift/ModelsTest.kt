@@ -6,6 +6,7 @@ import app.dayshift.data.DayShiftJson
 import app.dayshift.data.Subtask
 import app.dayshift.data.TaskGroup
 import app.dayshift.data.TaskItem
+import app.dayshift.data.TickLogEntry
 import app.dayshift.data.groupTasks
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -182,11 +183,31 @@ class ModelsTest {
 
         val settings = AppSettings(dayStartHour = 6, timezone = "Asia/Krasnoyarsk")
         // 07:28Z is 14:28 in Krasnoyarsk on the 17th
-        assertEquals("14:28", DayShiftJson.doneTimeOnDay("2026-12-17T07:28:41Z", "2026-12-17", settings))
+        assertEquals("14:28", DayShiftJson.tickTimeOnDay("2026-12-17T07:28:41Z", "2026-12-17", settings))
         // 03:00 local on the 18th is still the 17th's day (before 6 AM)
-        assertEquals("03:00", DayShiftJson.doneTimeOnDay("2026-12-17T20:00:00Z", "2026-12-17", settings))
+        assertEquals("03:00", DayShiftJson.tickTimeOnDay("2026-12-17T20:00:00Z", "2026-12-17", settings))
         // Ticked on the 17th for the 16th (back-filled): no real time
-        assertEquals(null, DayShiftJson.doneTimeOnDay("2026-12-17T07:28:41Z", "2026-12-16", settings))
-        assertEquals(null, DayShiftJson.doneTimeOnDay(null, "2026-12-17", settings))
+        assertEquals(null, DayShiftJson.tickTimeOnDay("2026-12-17T07:28:41Z", "2026-12-16", settings))
+        assertEquals(null, DayShiftJson.tickTimeOnDay(null, "2026-12-17", settings))
+    }
+
+    @Test
+    fun parsesRoughTickTimes() {
+        val task = DayShiftJson.parseTask(
+            org.json.JSONObject(
+                """
+                {"id": "s", "title": "Shower", "repeat_rule": "daily",
+                 "ticked_times": {"rough": true, "about": "...", "usual": "23:40", "samples": 4,
+                   "log": [{"date": "2026-12-17", "time": "15:01"}, {"date": "2026-12-15", "time": null}]}}
+                """
+            )
+        )
+        assertEquals("23:40", task.usualTickTime)
+        assertEquals(4, task.tickTimeSamples)
+        assertEquals(listOf(TickLogEntry("2026-12-17", "15:01"), TickLogEntry("2026-12-15", null)), task.tickLog)
+        val back = DayShiftJson.parseTask(org.json.JSONObject(DayShiftJson.toJson(
+            app.dayshift.data.DaySnapshot("2026-12-17", "2026-12-17", true, false, "", AppSettings(), emptyList(), listOf(task))
+        )).getJSONArray("tasks").getJSONObject(0))
+        assertEquals(task, back)
     }
 }

@@ -69,7 +69,7 @@ private class DayShiftTaskListFactory(
             } else {
                 header + group.tasks.flatMap { t ->
                     val doneTime = if (t.completed) {
-                        DayShiftJson.doneTimeOnDay(t.completedAt, snapshot.logicalDate, snapshot.settings)
+                        DayShiftJson.tickTimeOnDay(t.completedAt, snapshot.logicalDate, snapshot.settings)
                     } else {
                         null
                     }

@@ -844,7 +844,7 @@ private fun GroupCard(
                         task = task,
                         accentColor = accentColor,
                         doneTime = if (task.completed) {
-                            DayShiftJson.doneTimeOnDay(task.completedAt, snapshot.logicalDate, snapshot.settings)
+                            DayShiftJson.tickTimeOnDay(task.completedAt, snapshot.logicalDate, snapshot.settings)
                         } else {
                             null
                         },
@@ -912,7 +912,7 @@ private fun TaskRow(
                 )
                 if (waitingLabel != null || doneTime != null) {
                     Text(
-                        text = waitingLabel?.let { "⏳ $it" } ?: "✓ done $doneTime",
+                        text = waitingLabel?.let { "⏳ $it" } ?: "✓ ticked $doneTime",
                         color = if (waitingLabel != null) DSColors.Amber else accentColor,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
@@ -1030,21 +1030,21 @@ private fun TaskProgress(task: TaskItem) {
             )
             Text(rules.joinToString(", ").replaceFirstChar { it.uppercase() }, color = DSColors.Amber, fontSize = 12.sp)
         }
-        if (task.usualTime != null) {
+        if (task.usualTickTime != null) {
             Text(
-                "Usually done around ${task.usualTime} (from ${task.usualTimeSamples} day${if (task.usualTimeSamples == 1) "" else "s"})",
+                "Usually ticked around ~${task.usualTickTime} (rough, from ${task.tickTimeSamples} days)",
                 color = DSColors.Text,
                 fontSize = 12.sp,
             )
         }
-        if (task.doneLog.isNotEmpty()) {
+        if (task.tickLog.isNotEmpty()) {
             Text(
-                "Done: " + task.doneLog.joinToString(" · ") { e ->
+                "Ticked: " + task.tickLog.joinToString(" · ") { e ->
                     val day = runCatching {
                         java.time.LocalDate.parse(e.date)
                             .format(java.time.format.DateTimeFormatter.ofPattern("EEE d", java.util.Locale.US))
                     }.getOrDefault(e.date)
-                    if (e.time != null) "$day ${e.time}" else "$day (ticked later)"
+                    if (e.time != null) "$day ${e.time}" else "$day (ticked another day)"
                 },
                 color = DSColors.Muted,
                 fontSize = 11.sp,

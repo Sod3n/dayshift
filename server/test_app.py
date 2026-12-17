@@ -78,7 +78,7 @@ class DayShiftApiTests(unittest.TestCase):
         status, body = self._req("GET", "/health", auth=False)
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
-        self.assertEqual(body["api_version"], 4)
+        self.assertEqual(body["api_version"], 5)
 
         status, _ = self._req("GET", "/api/today", auth=False)
         self.assertEqual(status, 401)
@@ -296,28 +296,30 @@ class DayShiftApiTests(unittest.TestCase):
         status, _ = self._req("PATCH", f"/api/tasks/{daily['id']}", {"max_per_week": "x"})
         self.assertEqual(status, 400)
 
-    def test_done_times_usual_time_and_log(self) -> None:
+    def test_tick_times_are_marked_rough_with_usual_time_and_log(self) -> None:
         _, task = self._req("POST", "/api/tasks", {"title": "Stretch", "repeat_rule": "daily"})
         tid = task["id"]
-        self.assertIsNone(task["usual_time"])
+        self.assertIsNone(task["ticked_times"]["usual"])
+        self.assertTrue(task["ticked_times"]["rough"])
+        self.assertIn("not when it was done", task["ticked_times"]["about"])
         # Mon 14:00 and Tue 15:00 Riga, then Wed at 02:30 the next night (still Wednesday's day)
         self.current_utc = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
         self._req("POST", f"/api/tasks/{tid}/toggle")
         self.current_utc = datetime(2026, 12, 15, 13, 0, tzinfo=timezone.utc)
         _, two = self._req("POST", f"/api/tasks/{tid}/toggle")
         # Two same-day ticks aren't enough for a usual time
-        self.assertIsNone(two["usual_time"])
-        self.assertEqual(two["usual_time_samples"], 2)
+        self.assertIsNone(two["ticked_times"]["usual"])
+        self.assertEqual(two["ticked_times"]["samples"], 2)
         self.current_utc = datetime(2026, 12, 17, 0, 30, tzinfo=timezone.utc)
         self._req("POST", f"/api/tasks/{tid}/toggle")
         # Back-filled a week ago: counted as done, but it has no real time
         _, done = self._req("POST", f"/api/tasks/{tid}/toggle", {"date": "2026-12-10"})
 
         # Median of 14:00, 15:00 and 02:30 (late in the day, not early) is 15:00
-        self.assertEqual(done["usual_time"], "15:00")
-        self.assertEqual(done["usual_time_samples"], 3)
+        self.assertEqual(done["ticked_times"]["usual"], "15:00")
+        self.assertEqual(done["ticked_times"]["samples"], 3)
         self.assertEqual(
-            done["done_log"],
+            done["ticked_times"]["log"],
             [
                 {"date": "2026-12-16", "time": "02:30"},
                 {"date": "2026-12-15", "time": "15:00"},

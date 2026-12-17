@@ -25,14 +25,22 @@ VALID_REPEAT_RULES = ("none", "daily", "weekly")
 VALID_DIRECTIONS = ("min", "max")
 # Where a task sits in the day; "" is "anytime" (not tied to a time of day).
 VALID_TIMES_OF_DAY = ("", "morning", "day", "evening")
-# Completions (ticked on their own day) the usual done time is the median of; entries in done_log.
+# Ticks made on their own day that the usual tick time is the median of; entries in the tick log.
 USUAL_TIME_SAMPLES = 14
 USUAL_TIME_MIN_SAMPLES = 3
 DONE_LOG_SIZE = 7
+# Sent with every task's ticked_times (and README/AGENTS.md say the same) so that no reader,
+# human or agent, takes tick times for when things happen.
+TICK_TIMES_ABOUT = (
+    "ROUGH. These are the times the task was ticked in the app (completed_at too), not when it "
+    "was done: ticks often come hours later or earlier, e.g. a shower taken before sleep ticked "
+    "the next morning. Never work out a schedule, routine or time of day from them; time_of_day "
+    "is the user's own choice."
+)
 MAX_BODY_BYTES = 256 * 1024
 MAX_SUBTASKS = 50
 RECENT_DAYS = 28
-API_VERSION = 4
+API_VERSION = 5
 # Subtask checks of one-off tasks don't depend on the day: they use this key instead of a date.
 ONE_OFF_CHECK_KEY = ""
 
@@ -470,7 +478,7 @@ class DayShiftStore:
                         available_on = nxt.isoformat()
                         break
 
-        usual_time, samples, done_log = self._done_times(rows)
+        usual_time, samples, tick_log = self._done_times(rows)
         return {
             "streak": streak,
             "best_streak": best,
@@ -478,16 +486,18 @@ class DayShiftStore:
             "recent": "".join(recent),
             "available": available,
             "available_on": available_on,
-            "usual_time": usual_time,
-            "usual_time_samples": samples,
-            "done_log": done_log,
+            "ticked_times": self._ticked_times(usual_time, samples, tick_log),
         }
 
+    @staticmethod
+    def _ticked_times(usual: str | None, samples: int, log: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"rough": True, "about": TICK_TIMES_ABOUT, "usual": usual, "samples": samples, "log": log}
+
     def _done_times(self, rows: list[sqlite3.Row]) -> tuple[str | None, int, list[dict[str, Any]]]:
-        """When a task gets done: the median local time of its latest completions, and a log of
-        the last few. Rows are (logical_date, completed_at), newest first. A completion ticked
-        on another day (back-filled, imported or ticked ahead) has no real time: it is left out
-        of the median and shows time None in the log."""
+        """When a task gets ticked (rough, see TICK_TIMES_ABOUT): the median local time of its
+        latest ticks, and a log of the last few. Rows are (logical_date, completed_at), newest
+        first. A tick made on another day (back-filled, imported or ticked ahead) has no time
+        for its day at all: it is left out of the median and shows time None in the log."""
         settings = self.get_settings()
         tz = ZoneInfo(settings["timezone"])
         day_start = settings["day_start_hour"]
@@ -560,7 +570,7 @@ class DayShiftStore:
             stats = {
                 "streak": 0, "best_streak": 0, "total_done": 1 if completed else 0, "recent": "",
                 "available": True, "available_on": None,
-                "usual_time": None, "usual_time_samples": 0, "done_log": [],
+                "ticked_times": self._ticked_times(None, 0, []),
             }
         check_key = target_date.isoformat() if is_recurring else ONE_OFF_CHECK_KEY
         return {

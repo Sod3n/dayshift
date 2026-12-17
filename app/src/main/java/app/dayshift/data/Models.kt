@@ -20,9 +20,10 @@ data class Subtask(
     val done: Boolean = false,
 )
 
-/** One time a task was done: [time] is local HH:mm, or null when it was ticked on another day
- *  (back-filled or imported), so its real time isn't known. */
-data class DoneLogEntry(val date: String, val time: String?)
+/** One tick of a task for [date]: [time] is the local HH:mm it was ticked, or null when it was
+ *  ticked on another day (back-filled or imported). ROUGH: when it was ticked, not when it was
+ *  done (a shower before sleep may be ticked the next morning). */
+data class TickLogEntry(val date: String, val time: String?)
 
 /** Where a task sits in the day. [key] is the server's time_of_day; ANYTIME ("") isn't tied to a time. */
 enum class DayPart(val key: String, val label: String) {
@@ -74,10 +75,11 @@ data class TaskItem(
     /** False while a limit doesn't allow it yet on the shown day; [availableOn] says from when. */
     val available: Boolean = true,
     val availableOn: String? = null,
-    /** Median local time it gets done (HH:mm), from [usualTimeSamples] days. */
-    val usualTime: String? = null,
-    val usualTimeSamples: Int = 0,
-    val doneLog: List<DoneLogEntry> = emptyList(),
+    /** ROUGH: median local time (HH:mm) it gets *ticked*, from [tickTimeSamples] days; ticks come
+     *  late or early, so this says nothing reliable about when it is done. */
+    val usualTickTime: String? = null,
+    val tickTimeSamples: Int = 0,
+    val tickLog: List<TickLogEntry> = emptyList(),
     val notes: String = "",
     val dueDate: String? = null,
     val sortOrder: Int = 0,
@@ -197,10 +199,11 @@ object DayShiftJson {
                 if (d in 1..7) repeatDays.add(d)
             }
         }
-        val logArr = obj.optJSONArray("done_log") ?: JSONArray()
-        val doneLog = (0 until logArr.length()).map { i ->
+        val ticked = obj.optJSONObject("ticked_times") ?: JSONObject()
+        val logArr = ticked.optJSONArray("log") ?: JSONArray()
+        val tickLog = (0 until logArr.length()).map { i ->
             val e = logArr.getJSONObject(i)
-            DoneLogEntry(
+            TickLogEntry(
                 date = e.optString("date", ""),
                 time = e.optString("time", "").takeIf { it.isNotEmpty() && !e.isNull("time") },
             )
@@ -223,9 +226,9 @@ object DayShiftJson {
             maxPerWeek = obj.optInt("max_per_week", 0),
             available = obj.optBoolean("available", true),
             availableOn = obj.optString("available_on", "").takeIf { it.isNotEmpty() && !obj.isNull("available_on") },
-            usualTime = obj.optString("usual_time", "").takeIf { it.isNotEmpty() && !obj.isNull("usual_time") },
-            usualTimeSamples = obj.optInt("usual_time_samples", 0),
-            doneLog = doneLog,
+            usualTickTime = ticked.optString("usual", "").takeIf { it.isNotEmpty() && !ticked.isNull("usual") },
+            tickTimeSamples = ticked.optInt("samples", 0),
+            tickLog = tickLog,
             notes = obj.optString("notes", ""),
             dueDate = obj.optString("due_date", "").takeIf { it.isNotEmpty() && !obj.isNull("due_date") },
             sortOrder = obj.optInt("sort_order", 0),
@@ -360,13 +363,18 @@ object DayShiftJson {
             o.put("max_per_week", t.maxPerWeek)
             o.put("available", t.available)
             if (t.availableOn != null) o.put("available_on", t.availableOn)
-            if (t.usualTime != null) o.put("usual_time", t.usualTime)
-            o.put("usual_time_samples", t.usualTimeSamples)
             val logArr = JSONArray()
-            t.doneLog.forEach { e ->
+            t.tickLog.forEach { e ->
                 logArr.put(JSONObject().put("date", e.date).put("time", e.time ?: JSONObject.NULL))
             }
-            o.put("done_log", logArr)
+            o.put(
+                "ticked_times",
+                JSONObject()
+                    .put("rough", true)
+                    .put("usual", t.usualTickTime ?: JSONObject.NULL)
+                    .put("samples", t.tickTimeSamples)
+                    .put("log", logArr),
+            )
             o.put("notes", t.notes)
             if (t.dueDate != null) o.put("due_date", t.dueDate)
             o.put("sort_order", t.sortOrder)
@@ -405,9 +413,10 @@ object DayShiftJson {
         }
     }.getOrDefault("Ready $availableOn")
 
-    /** Local HH:mm the task was ticked done, if that happened on [logicalDate] itself (between
-     *  its day start and the next one); null for back-filled or forward ticks. */
-    fun doneTimeOnDay(completedAt: String?, logicalDate: String, settings: AppSettings): String? {
+    /** Local HH:mm the task was ticked, if it was ticked on [logicalDate] itself (between its day
+     *  start and the next one); null for back-filled or forward ticks. ROUGH: tick time, not
+     *  when it was done. */
+    fun tickTimeOnDay(completedAt: String?, logicalDate: String, settings: AppSettings): String? {
         if (completedAt.isNullOrBlank()) return null
         return runCatching {
             val zone = runCatching { ZoneId.of(settings.timezone) }.getOrDefault(ZoneId.systemDefault())
