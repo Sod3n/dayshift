@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import ssl
 import subprocess
 import sys
 from typing import Any
@@ -22,6 +23,16 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 CONFIG_PATH = os.path.expanduser(os.environ.get("DAYSHIFT_CONFIG", "~/.dayshift/config.json"))
+
+
+def ssl_context() -> ssl.SSLContext:
+    try:
+        import certifi  # type: ignore[import-not-found]
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        if os.path.exists("/etc/ssl/cert.pem"):
+            return ssl.create_default_context(cafile="/etc/ssl/cert.pem")
+        return ssl.create_default_context()
 
 
 def load_config() -> dict[str, str]:
@@ -80,7 +91,7 @@ def api_call(method: str, path: str, body: dict[str, Any] | None = None, query: 
         },
     )
     try:
-        with urlopen(req, timeout=15) as resp:
+        with urlopen(req, timeout=15, context=ssl_context()) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except HTTPError as err:
         sys.exit(f"HTTP {err.code}: {err.read().decode('utf-8', errors='replace')}")
@@ -182,6 +193,27 @@ def main() -> None:
 
     p_del_e = sub.add_parser("del-entry", help="Delete a counter entry")
     p_del_e.add_argument("id")
+
+    p_logs = sub.add_parser("logs", help="List quick logs / daily notes")
+    p_logs.add_argument("--date", help="Logical date YYYY-MM-DD")
+    p_logs.add_argument("--days", type=int, help="Fetch last N days instead of a single day")
+    p_logs.add_argument("--tag", help="Filter by tag")
+
+    p_add_l = sub.add_parser("add-log", help="Add a quick log / note")
+    p_add_l.add_argument("text")
+    p_add_l.add_argument("--tag", default="")
+    p_add_l.add_argument("--min", dest="duration_min", type=int, default=0, help="Optional duration in minutes")
+    p_add_l.add_argument("--date", help="Logical date YYYY-MM-DD")
+
+    p_edit_l = sub.add_parser("edit-log", help="Edit a quick log / note")
+    p_edit_l.add_argument("id")
+    p_edit_l.add_argument("--text")
+    p_edit_l.add_argument("--tag")
+    p_edit_l.add_argument("--min", dest="duration_min", type=int)
+    p_edit_l.add_argument("--date")
+
+    p_del_l = sub.add_parser("del-log", help="Delete a quick log / note")
+    p_del_l.add_argument("id")
 
     p_set = sub.add_parser("settings", help="Get or update settings")
     p_set.add_argument("--day-start", type=int)
@@ -295,6 +327,26 @@ def main() -> None:
         res = api_call("POST", f"/api/counters/{args.counter_id}/entries", body)
     elif args.cmd == "del-entry":
         res = api_call("DELETE", f"/api/counter-entries/{args.id}")
+    elif args.cmd == "logs":
+        res = api_call("GET", "/api/logs", query={"date": args.date, "days": args.days, "tag": args.tag})
+    elif args.cmd == "add-log":
+        body = {"text": args.text, "tag": args.tag, "duration_min": args.duration_min}
+        if args.date:
+            body["date"] = args.date
+        res = api_call("POST", "/api/logs", body)
+    elif args.cmd == "edit-log":
+        patch = {}
+        if args.text is not None:
+            patch["text"] = args.text
+        if args.tag is not None:
+            patch["tag"] = args.tag
+        if args.duration_min is not None:
+            patch["duration_min"] = args.duration_min
+        if args.date is not None:
+            patch["date"] = args.date
+        res = api_call("PATCH", f"/api/logs/{args.id}", patch)
+    elif args.cmd == "del-log":
+        res = api_call("DELETE", f"/api/logs/{args.id}")
     elif args.cmd == "settings":
         patch = {}
         if args.day_start is not None:

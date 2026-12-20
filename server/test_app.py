@@ -78,7 +78,7 @@ class DayShiftApiTests(unittest.TestCase):
         status, body = self._req("GET", "/health", auth=False)
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
-        self.assertEqual(body["api_version"], 5)
+        self.assertEqual(body["api_version"], 6)
 
         status, _ = self._req("GET", "/api/today", auth=False)
         self.assertEqual(status, 401)
@@ -362,8 +362,65 @@ class DayShiftApiTests(unittest.TestCase):
             self.assertEqual(snap["tasks"][0]["repeat_rule"], "daily")
             self.assertEqual(snap["tasks"][0]["section"], "general")
             self.assertEqual(snap["tasks"][0]["subtasks"], [])
+            self.assertEqual(snap["logs"], [])
         finally:
             migrated.close()
+
+    def test_quick_logs_crud_rollover_and_summary(self) -> None:
+        # Late night at 01:30 Riga -> logical day 2026-12-16
+        status, first = self._req(
+            "POST",
+            "/api/logs",
+            {"text": "Obsessed with cosplay hobby, tried makeup", "tag": "cosplay", "duration_min": 45},
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(first["logical_date"], "2026-12-16")
+        self.assertEqual(first["tag"], "cosplay")
+        self.assertEqual(first["duration_min"], 45)
+
+        status, second = self._req("POST", "/api/logs", {"text": "Low battery after work"})
+        self.assertEqual(status, 201)
+        self.assertEqual((second["tag"], second["duration_min"]), ("", 0))
+
+        # Validation
+        status, _ = self._req("POST", "/api/logs", {"text": "   "})
+        self.assertEqual(status, 400)
+        status, _ = self._req("POST", "/api/logs", {"text": "Bad min", "duration_min": -5})
+        self.assertEqual(status, 400)
+
+        # Included in /api/today
+        _, today = self._req("GET", "/api/today")
+        self.assertEqual([e["id"] for e in today["logs"]], [first["id"], second["id"]])
+
+        # Filtering and multi-day query
+        _, filtered = self._req("GET", "/api/logs?tag=COSPLAY")
+        self.assertEqual([e["id"] for e in filtered["logs"]], [first["id"]])
+
+        self._req("POST", "/api/logs", {"text": "Yesterday note", "date": "2026-12-15"})
+        _, recent = self._req("GET", "/api/logs?days=3")
+        self.assertEqual(len(recent["logs"]), 3)
+
+        # Edit
+        status, edited = self._req(
+            "PATCH",
+            f"/api/logs/{first['id']}",
+            {"text": "Cosplay makeup test", "tag": "hobby", "duration_min": 60},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual((edited["text"], edited["tag"], edited["duration_min"]), ("Cosplay makeup test", "hobby", 60))
+
+        # Summary includes logs per day
+        _, summary = self._req("GET", "/api/summary?days=2")
+        by_day = {d["logical_date"]: d for d in summary["days"]}
+        self.assertEqual(by_day["2026-12-16"]["logs_count"], 2)
+        self.assertEqual(by_day["2026-12-15"]["logs_count"], 1)
+
+        # Delete
+        status, deleted = self._req("DELETE", f"/api/logs/{second['id']}")
+        self.assertEqual(status, 200)
+        self.assertEqual(deleted["deleted"], second["id"])
+        status, _ = self._req("DELETE", f"/api/logs/{second['id']}")
+        self.assertEqual(status, 404)
 
 
 if __name__ == "__main__":

@@ -167,6 +167,15 @@ data class CounterItem(
     }
 }
 
+data class DayLogEntry(
+    val id: String,
+    val logicalDate: String,
+    val text: String,
+    val tag: String = "",
+    val durationMin: Int = 0,
+    val loggedAt: String = "",
+)
+
 data class DaySnapshot(
     val logicalDate: String,
     val currentLogicalDate: String,
@@ -176,6 +185,7 @@ data class DaySnapshot(
     val settings: AppSettings,
     val counters: List<CounterItem>,
     val tasks: List<TaskItem>,
+    val logs: List<DayLogEntry> = emptyList(),
     val upcomingCount: Int = 0,
 ) {
     val pinnedCounters: List<CounterItem> get() = counters.filter { it.pinned }
@@ -280,6 +290,15 @@ object DayShiftJson {
         )
     }
 
+    fun parseLog(obj: JSONObject): DayLogEntry = DayLogEntry(
+        id = obj.getString("id"),
+        logicalDate = obj.optString("logical_date", ""),
+        text = obj.optString("text", ""),
+        tag = obj.optString("tag", ""),
+        durationMin = obj.optInt("duration_min", 0).coerceAtLeast(0),
+        loggedAt = obj.optString("logged_at", ""),
+    )
+
     fun parseDaySnapshot(raw: String): DaySnapshot {
         val obj = JSONObject(raw)
         val settings = parseSettings(obj.optJSONObject("settings") ?: JSONObject())
@@ -287,6 +306,8 @@ object DayShiftJson {
         val tasks = (0 until tasksArr.length()).map { parseTask(tasksArr.getJSONObject(it)) }
         val countersArr = obj.optJSONArray("counters") ?: JSONArray()
         val counters = (0 until countersArr.length()).map { parseCounter(countersArr.getJSONObject(it)) }
+        val logsArr = obj.optJSONArray("logs") ?: JSONArray()
+        val logs = (0 until logsArr.length()).map { parseLog(logsArr.getJSONObject(it)) }
         return DaySnapshot(
             logicalDate = obj.getString("logical_date"),
             currentLogicalDate = obj.optString("current_logical_date", obj.getString("logical_date")),
@@ -296,6 +317,7 @@ object DayShiftJson {
             settings = settings,
             counters = counters,
             tasks = tasks,
+            logs = logs,
             upcomingCount = obj.optInt("upcoming_count", 0),
         )
     }
@@ -392,6 +414,20 @@ object DayShiftJson {
             tasksArr.put(o)
         }
         root.put("tasks", tasksArr)
+
+        val logsArr = JSONArray()
+        snapshot.logs.forEach { l ->
+            logsArr.put(
+                JSONObject()
+                    .put("id", l.id)
+                    .put("logical_date", l.logicalDate)
+                    .put("text", l.text)
+                    .put("tag", l.tag)
+                    .put("duration_min", l.durationMin)
+                    .put("logged_at", l.loggedAt)
+            )
+        }
+        root.put("logs", logsArr)
         return root.toString()
     }
 

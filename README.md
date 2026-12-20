@@ -4,6 +4,7 @@ Personal Android tasks with checklists and streaks, plus general daily numeric c
 
 - **No midnight cutoff:** At 2:30 AM it is still your current day—bedtime tasks stay active and late-night counter entries (calories, water, protein, etc.) log to the right day until 6:00 AM.
 - **General numeric counters:** Create any daily counter with custom unit, target, direction (`min` goal or `max` limit), quick-add buttons, entry log, and home-screen widget pinning.
+- **Quick Log / daily notes:** Jot arbitrary activities, hobbies, obsessions, or notes for any logical day with optional `#tag` and minutes (accessible from both the app and the widget's `+ Log` button).
 - **Flexible tasks:** one-off / daily / weekly-by-weekday recurrence, lists/tags, and priority levels, grouped by time of day (Morning, Day, Evening, or Anytime); a group with nothing left to do folds away.
 - **Limits for things you can do, not must:** at least N days between times and at most N times in 7 days (e.g. every 2–3 days, max 3 a week); until then the task shows when it's ready.
 - **Subtasks:** checklist items you can tick one by one (per day for recurring tasks); ticking the last one completes the task.
@@ -52,5 +53,6 @@ All `/api/*` endpoints require `Authorization: Bearer <DAYSHIFT_TOKEN>`:
 - `POST /api/tasks/{id}/history` — `{"done": ["YYYY-MM-DD", …]}` marks a recurring task done on past days (imports)
 - `GET/POST /api/counters`, `GET/PATCH/DELETE /api/counters/{id}`
 - `POST /api/counters/{id}/entries`, `PATCH/DELETE /api/counter-entries/{entry_id}`
+- `GET/POST /api/logs`, `PATCH/DELETE /api/logs/{id}` — daily quick logs / notes (`text`, optional `tag`, `duration_min`, `date`; also included in `/api/today` and `/api/summary`)
 - `GET/PATCH /api/settings` — `day_start_hour` (0..12), `timezone`
 - `GET /api/summary?days=7` — multi-day totals

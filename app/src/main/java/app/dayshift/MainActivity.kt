@@ -51,6 +51,10 @@ class MainActivity : ComponentActivity() {
     private fun consumeIntent(intent: Intent?) {
         when (intent?.action) {
             ACTION_ADD_TASK -> pendingQuickAction = QuickAction.AddTask
+            ACTION_ADD_LOG -> {
+                val date = intent.getStringExtra(EXTRA_DATE)
+                pendingQuickAction = QuickAction.AddLog(date)
+            }
             ACTION_LOG_COUNTER -> {
                 val cid = intent.getStringExtra(EXTRA_COUNTER_ID)
                 pendingQuickAction = QuickAction.LogCounter(cid)
@@ -60,7 +64,9 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val ACTION_ADD_TASK = "app.dayshift.ACTION_ADD_TASK"
+        const val ACTION_ADD_LOG = "app.dayshift.ACTION_ADD_LOG"
         const val ACTION_LOG_COUNTER = "app.dayshift.ACTION_LOG_COUNTER"
         const val EXTRA_COUNTER_ID = "counter_id"
+        const val EXTRA_DATE = "date"
     }
 }

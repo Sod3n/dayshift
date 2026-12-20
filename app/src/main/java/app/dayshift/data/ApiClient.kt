@@ -177,6 +177,30 @@ class ApiClient(
         return DayShiftJson.parseCounter(resp.getJSONObject("counter"))
     }
 
+    // Quick Logs / Daily Notes
+    fun createLog(text: String, tag: String = "", durationMin: Int = 0, date: String? = null): DayLogEntry {
+        val body = JSONObject().apply {
+            put("text", text)
+            if (tag.isNotBlank()) put("tag", tag)
+            if (durationMin > 0) put("duration_min", durationMin)
+            if (!date.isNullOrBlank()) put("date", date)
+        }
+        return DayShiftJson.parseLog(JSONObject(request("POST", "/api/logs", body)))
+    }
+
+    fun updateLog(id: String, text: String, tag: String = "", durationMin: Int = 0): DayLogEntry {
+        val body = JSONObject().apply {
+            put("text", text)
+            put("tag", tag)
+            put("duration_min", durationMin)
+        }
+        return DayShiftJson.parseLog(JSONObject(request("PATCH", "/api/logs/$id", body)))
+    }
+
+    fun deleteLog(id: String) {
+        request("DELETE", "/api/logs/$id")
+    }
+
     fun updateSettings(dayStartHour: Int? = null, timezone: String? = null): AppSettings {
         val body = JSONObject().apply {
             if (dayStartHour != null) put("day_start_hour", dayStartHour)

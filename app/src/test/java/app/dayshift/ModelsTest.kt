@@ -103,6 +103,16 @@ class ModelsTest {
                   "completed": true,
                   "streak": 4
                 }
+              ],
+              "logs": [
+                {
+                  "id": "l1",
+                  "logical_date": "2026-12-16",
+                  "text": "Cosplay makeup test",
+                  "tag": "cosplay",
+                  "duration_min": 45,
+                  "logged_at": "2026-12-16T18:10:00Z"
+                }
               ]
             }
         """.trimIndent()
@@ -112,6 +122,10 @@ class ModelsTest {
         assertTrue(parsed.isLateNight)
         assertEquals(6, parsed.settings.dayStartHour)
         assertEquals(2, parsed.counters.size)
+        assertEquals(1, parsed.logs.size)
+        assertEquals("Cosplay makeup test", parsed.logs[0].text)
+        assertEquals("cosplay", parsed.logs[0].tag)
+        assertEquals(45, parsed.logs[0].durationMin)
         assertEquals("650 left", parsed.counters[0].statusLabel())
         assertEquals("1000 to go", parsed.counters[1].statusLabel())
         assertEquals(listOf(1, 3, 5), parsed.tasks[1].repeatDays)

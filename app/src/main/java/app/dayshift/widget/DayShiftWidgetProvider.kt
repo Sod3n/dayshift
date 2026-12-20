@@ -326,6 +326,24 @@ class DayShiftWidgetProvider : AppWidgetProvider() {
                     broadcast(context, ACTION_DAY_NEXT, appWidgetId * 10 + 9),
                 )
 
+                // + Log opens MainActivity directly into Quick Log dialog (for the shown day)
+                val addLogIntent = Intent(context, MainActivity::class.java).apply {
+                    action = MainActivity.ACTION_ADD_LOG
+                    if (offset != 0 && shownDate != null) {
+                        putExtra(MainActivity.EXTRA_DATE, shownDate)
+                    }
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                rv.setOnClickPendingIntent(
+                    R.id.widget_btn_add_log,
+                    PendingIntent.getActivity(
+                        context,
+                        appWidgetId * 10 + 4,
+                        addLogIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    ),
+                )
+
                 // + Task opens MainActivity directly into Add Task dialog
                 val addTaskIntent = Intent(context, MainActivity::class.java).apply {
                     action = MainActivity.ACTION_ADD_TASK

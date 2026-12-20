@@ -295,6 +295,50 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // Quick Logs / Daily Notes
+    fun addLog(text: String, tag: String = "", durationMin: Int = 0, dateOverride: String? = null) {
+        val cleanText = text.trim()
+        if (cleanText.isBlank()) return
+        val targetDate = dateOverride ?: selectedDate ?: snapshot?.logicalDate
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { api().createLog(cleanText, tag.trim(), durationMin.coerceAtLeast(0), date = targetDate) }
+            }
+            res.onSuccess { refresh(selectedDate) }
+                .onFailure { err -> errorMessage = err.message ?: "Failed to add log" }
+        }
+    }
+
+    fun updateLog(id: String, text: String, tag: String = "", durationMin: Int = 0) {
+        val cleanText = text.trim()
+        if (cleanText.isBlank()) return
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { api().updateLog(id, cleanText, tag.trim(), durationMin.coerceAtLeast(0)) }
+            }
+            res.onSuccess { refresh(selectedDate) }
+                .onFailure { err -> errorMessage = err.message ?: "Failed to update log" }
+        }
+    }
+
+    fun deleteLog(id: String) {
+        snapshot?.let { snap ->
+            val optimistic = snap.copy(logs = snap.logs.filterNot { it.id == id })
+            snapshot = optimistic
+            if (optimistic.isToday) {
+                store.saveTodaySnapshot(optimistic)
+            }
+        }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { runCatching { api().deleteLog(id) } }
+            res.onSuccess { refresh(selectedDate) }
+                .onFailure { err ->
+                    errorMessage = err.message ?: "Failed to delete log"
+                    refresh(selectedDate)
+                }
+        }
+    }
+
     fun updateServerSettings(dayStartHour: Int, timezone: String) {
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {

@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.sp
 import app.dayshift.BuildConfig
 import app.dayshift.data.CounterEntry
 import app.dayshift.data.CounterItem
+import app.dayshift.data.DayLogEntry
 import app.dayshift.data.DayShiftJson
 import app.dayshift.data.DaySnapshot
 import app.dayshift.data.Subtask
@@ -77,6 +78,7 @@ import java.util.Locale
 
 sealed interface QuickAction {
     data object AddTask : QuickAction
+    data class AddLog(val date: String? = null) : QuickAction
     data class LogCounter(val counterId: String?) : QuickAction
 }
 
@@ -93,6 +95,9 @@ fun DayShiftRoot(
     var showCreateCounter by remember { mutableStateOf(false) }
     var editingCounter by remember { mutableStateOf<CounterItem?>(null) }
     var loggingCounter by remember { mutableStateOf<CounterItem?>(null) }
+    var addingLog by remember { mutableStateOf(false) }
+    var addingLogDate by remember { mutableStateOf<String?>(null) }
+    var editingLog by remember { mutableStateOf<DayLogEntry?>(null) }
 
     LaunchedEffect(initialQuickAction, vm.snapshot) {
         if (initialQuickAction != null && vm.isConfigured) {
@@ -101,6 +106,11 @@ fun DayShiftRoot(
                 QuickAction.AddTask -> {
                     newTaskPart = DayPart.ANYTIME
                     addingTask = true
+                    onQuickActionConsumed()
+                }
+                is QuickAction.AddLog -> {
+                    addingLogDate = initialQuickAction.date
+                    addingLog = true
                     onQuickActionConsumed()
                 }
                 is QuickAction.LogCounter -> {
@@ -135,6 +145,11 @@ fun DayShiftRoot(
                 onCreateCounter = { showCreateCounter = true },
                 onEditCounter = { editingCounter = it },
                 onLogCounter = { loggingCounter = it },
+                onAddLog = {
+                    addingLogDate = null
+                    addingLog = true
+                },
+                onEditLog = { editingLog = it },
             )
         }
 
@@ -206,6 +221,37 @@ fun DayShiftRoot(
                 },
             )
         }
+
+        if (addingLog) {
+            QuickLogDialog(
+                existing = null,
+                onDismiss = {
+                    addingLog = false
+                    addingLogDate = null
+                },
+                onSave = { text, tag, durationMin ->
+                    vm.addLog(text, tag, durationMin, dateOverride = addingLogDate)
+                    addingLog = false
+                    addingLogDate = null
+                },
+                onDelete = null,
+            )
+        }
+
+        editingLog?.let { entry ->
+            QuickLogDialog(
+                existing = entry,
+                onDismiss = { editingLog = null },
+                onSave = { text, tag, durationMin ->
+                    vm.updateLog(entry.id, text, tag, durationMin)
+                    editingLog = null
+                },
+                onDelete = {
+                    vm.deleteLog(entry.id)
+                    editingLog = null
+                },
+            )
+        }
     }
 }
 
@@ -218,6 +264,8 @@ private fun TodayScreen(
     onCreateCounter: () -> Unit,
     onEditCounter: (CounterItem) -> Unit,
     onLogCounter: (CounterItem) -> Unit,
+    onAddLog: () -> Unit,
+    onEditLog: (DayLogEntry) -> Unit,
 ) {
     val snap = vm.snapshot
     var expandedCounters by remember { mutableStateOf(setOf<String>()) }
@@ -379,6 +427,16 @@ private fun TodayScreen(
                             )
                         }
                     }
+                }
+
+                item(key = "quick_log_card") {
+                    QuickLogCard(
+                        logs = snap.logs,
+                        timezone = snap.settings.timezone,
+                        onAdd = onAddLog,
+                        onEdit = onEditLog,
+                        onDelete = { vm.deleteLog(it.id) },
+                    )
                 }
 
                 item {
@@ -1464,6 +1522,265 @@ private fun LogCounterDialog(
                 enabled = amount != null && amount != 0,
             ) {
                 Text("Log")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel", color = DSColors.Muted) }
+        },
+    )
+}
+
+@Composable
+private fun QuickLogCard(
+    logs: List<DayLogEntry>,
+    timezone: String,
+    onAdd: () -> Unit,
+    onEdit: (DayLogEntry) -> Unit,
+    onDelete: (DayLogEntry) -> Unit,
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = DSColors.Card),
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, DSColors.Border),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Quick Log",
+                    color = DSColors.Text,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                )
+                if (logs.isNotEmpty()) {
+                    Text(
+                        "${logs.size}",
+                        color = DSColors.Sleep,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.width(10.dp))
+                }
+                Surface(
+                    color = DSColors.Sleep.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.clickable(onClick = onAdd),
+                ) {
+                    Text(
+                        "+ Log",
+                        color = DSColors.Sleep,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    )
+                }
+            }
+
+            if (logs.isEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Jot arbitrary activities, hobbies, obsessions, or quick notes",
+                    color = DSColors.Muted,
+                    fontSize = 12.sp,
+                )
+            } else {
+                Spacer(Modifier.height(8.dp))
+                logs.reversed().forEachIndexed { idx, entry ->
+                    if (idx > 0) HorizontalDivider(color = DSColors.Border.copy(alpha = 0.6f))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onEdit(entry) }
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        val timeStr = DayShiftJson.formatLocalTime(entry.loggedAt, timezone)
+                        Text(
+                            timeStr,
+                            color = DSColors.Muted,
+                            fontSize = 12.sp,
+                            modifier = Modifier
+                                .width(44.dp)
+                                .padding(top = 1.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                entry.text,
+                                color = DSColors.Text,
+                                fontSize = 14.sp,
+                            )
+                            if (entry.tag.isNotBlank() || entry.durationMin > 0) {
+                                Spacer(Modifier.height(4.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (entry.tag.isNotBlank()) {
+                                        Surface(
+                                            color = DSColors.Sleep.copy(alpha = 0.16f),
+                                            shape = RoundedCornerShape(6.dp),
+                                        ) {
+                                            Text(
+                                                "#${entry.tag}",
+                                                color = DSColors.Sleep,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+                                    if (entry.durationMin > 0) {
+                                        Surface(
+                                            color = DSColors.CardElevated,
+                                            shape = RoundedCornerShape(6.dp),
+                                        ) {
+                                            Text(
+                                                "${entry.durationMin} min",
+                                                color = DSColors.Amber,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "×",
+                            color = DSColors.Muted,
+                            fontSize = 16.sp,
+                            modifier = Modifier
+                                .clickable { onDelete(entry) }
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickLogDialog(
+    existing: DayLogEntry?,
+    onDismiss: () -> Unit,
+    onSave: (text: String, tag: String, durationMin: Int) -> Unit,
+    onDelete: (() -> Unit)?,
+) {
+    var text by remember(existing) { mutableStateOf(existing?.text ?: "") }
+    var tag by remember(existing) { mutableStateOf(existing?.tag ?: "") }
+    var durationText by remember(existing) {
+        mutableStateOf(if (existing != null && existing.durationMin > 0) existing.durationMin.toString() else "")
+    }
+    val suggestedTags = listOf("hobby", "cosplay", "obsession", "mood", "health")
+    val suggestedMins = listOf(15, 30, 60)
+    val parsedMin = durationText.trim().toIntOrNull()?.coerceIn(0, 1440) ?: 0
+    val durationValid = durationText.isBlank() || (durationText.trim().toIntOrNull()?.let { it in 0..1440 } == true)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = DSColors.Card,
+        title = {
+            Text(
+                if (existing == null) "Quick Log" else "Edit Log",
+                color = DSColors.Text,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    label = { Text("Activity or note") },
+                    placeholder = { Text("e.g. Cosplay makeup practice, feeling obsessed with...") },
+                    minLines = 2,
+                    maxLines = 5,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = tag,
+                    onValueChange = { tag = it },
+                    label = { Text("Tag (optional)") },
+                    placeholder = { Text("e.g. cosplay, obsession, hobby") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    suggestedTags.forEach { preset ->
+                        val active = tag.trim().equals(preset, ignoreCase = true)
+                        Surface(
+                            color = if (active) DSColors.Sleep.copy(alpha = 0.22f) else DSColors.CardElevated,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, if (active) DSColors.Sleep else DSColors.Border),
+                            modifier = Modifier.clickable { tag = if (active) "" else preset },
+                        ) {
+                            Text(
+                                "#$preset",
+                                color = if (active) DSColors.Sleep else DSColors.Muted,
+                                fontSize = 12.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                            )
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = durationText,
+                        onValueChange = { durationText = it },
+                        label = { Text("Minutes (optional)") },
+                        placeholder = { Text("0") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    suggestedMins.forEach { mins ->
+                        val active = durationText.trim() == mins.toString()
+                        Surface(
+                            color = if (active) DSColors.Amber.copy(alpha = 0.2f) else DSColors.CardElevated,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, if (active) DSColors.Amber else DSColors.Border),
+                            modifier = Modifier.clickable {
+                                durationText = if (active) "" else mins.toString()
+                            },
+                        ) {
+                            Text(
+                                "${mins}m",
+                                color = if (active) DSColors.Amber else DSColors.Muted,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                            )
+                        }
+                    }
+                }
+                if (onDelete != null) {
+                    TextButton(onClick = onDelete) {
+                        Text("Delete log", color = DSColors.Red, fontSize = 13.sp)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(text, tag, parsedMin) },
+                enabled = text.isNotBlank() && durationValid,
+            ) {
+                Text("Save")
             }
         },
         dismissButton = {

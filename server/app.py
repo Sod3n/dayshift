@@ -39,8 +39,10 @@ TICK_TIMES_ABOUT = (
 )
 MAX_BODY_BYTES = 256 * 1024
 MAX_SUBTASKS = 50
+MAX_LOG_TEXT_LEN = 2000
+MAX_LOG_TAG_LEN = 40
 RECENT_DAYS = 28
-API_VERSION = 5
+API_VERSION = 6
 # Subtask checks of one-off tasks don't depend on the day: they use this key instead of a date.
 ONE_OFF_CHECK_KEY = ""
 
@@ -243,6 +245,18 @@ class DayShiftStore:
 
             CREATE INDEX IF NOT EXISTS idx_counter_entries_lookup
                 ON counter_entries(counter_id, logical_date);
+
+            CREATE TABLE IF NOT EXISTS day_logs (
+                id TEXT PRIMARY KEY,
+                logical_date TEXT NOT NULL,
+                text TEXT NOT NULL,
+                tag TEXT NOT NULL DEFAULT '',
+                duration_min INTEGER NOT NULL DEFAULT 0,
+                logged_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_day_logs_date
+                ON day_logs(logical_date, logged_at);
             """
         )
 
@@ -831,6 +845,118 @@ class DayShiftStore:
             self._conn.commit()
         return {"deleted": entry_id, "counter": self.get_counter(counter_id, logical_date)}
 
+    # Quick Logs / Daily Notes
+    @staticmethod
+    def _serialize_log(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "logical_date": row["logical_date"],
+            "text": row["text"],
+            "tag": row["tag"],
+            "duration_min": int(row["duration_min"]),
+            "logged_at": row["logged_at"],
+        }
+
+    def get_logs(
+        self,
+        date_override: str | None = None,
+        days: int | None = None,
+        tag: str | None = None,
+    ) -> list[dict[str, Any]]:
+        info = self.current_day_info()
+        tag_filter = (tag or "").strip().lower()
+        with self._lock:
+            if days is not None:
+                n = max(1, min(90, int(days)))
+                end_date = date.fromisoformat(validate_date_str(date_override, "date") or info.logical_date_str)
+                start_str = (end_date - timedelta(days=n - 1)).isoformat()
+                end_str = end_date.isoformat()
+                if tag_filter:
+                    rows = self._conn.execute(
+                        "SELECT * FROM day_logs WHERE logical_date BETWEEN ? AND ? AND LOWER(tag) = ? "
+                        "ORDER BY logical_date DESC, logged_at DESC, rowid DESC",
+                        (start_str, end_str, tag_filter),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        "SELECT * FROM day_logs WHERE logical_date BETWEEN ? AND ? "
+                        "ORDER BY logical_date DESC, logged_at DESC, rowid DESC",
+                        (start_str, end_str),
+                    ).fetchall()
+            else:
+                target_str = validate_date_str(date_override, "date") or info.logical_date_str
+                if tag_filter:
+                    rows = self._conn.execute(
+                        "SELECT * FROM day_logs WHERE logical_date = ? AND LOWER(tag) = ? "
+                        "ORDER BY logged_at ASC, rowid ASC",
+                        (target_str, tag_filter),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        "SELECT * FROM day_logs WHERE logical_date = ? ORDER BY logged_at ASC, rowid ASC",
+                        (target_str,),
+                    ).fetchall()
+        return [self._serialize_log(r) for r in rows]
+
+    def create_log(self, payload: dict[str, Any]) -> dict[str, Any]:
+        text = str(payload.get("text", "")).strip()
+        if not text:
+            raise ValueError("text is required")
+        if len(text) > MAX_LOG_TEXT_LEN:
+            raise ValueError(f"text must be at most {MAX_LOG_TEXT_LEN} characters")
+        tag = str(payload.get("tag", "")).strip()
+        if len(tag) > MAX_LOG_TAG_LEN:
+            raise ValueError(f"tag must be at most {MAX_LOG_TAG_LEN} characters")
+        duration_min = self._int_field(payload, "duration_min", 0, 0, 1440)
+        info = self.current_day_info()
+        target_str = validate_date_str(payload.get("date"), "date") or info.logical_date_str
+        log_id = uuid.uuid4().hex[:12]
+        logged_at = utc_now_iso(self._now())
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO day_logs (id, logical_date, text, tag, duration_min, logged_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (log_id, target_str, text, tag, duration_min, logged_at),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM day_logs WHERE id = ?", (log_id,)).fetchone()
+        return self._serialize_log(row)
+
+    def update_log(self, log_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        with self._lock:
+            existing = self._conn.execute("SELECT * FROM day_logs WHERE id = ?", (log_id,)).fetchone()
+            if existing is None:
+                return None
+            text = existing["text"]
+            if "text" in payload:
+                text = str(payload["text"]).strip()
+                if not text:
+                    raise ValueError("text cannot be empty")
+                if len(text) > MAX_LOG_TEXT_LEN:
+                    raise ValueError(f"text must be at most {MAX_LOG_TEXT_LEN} characters")
+            tag = existing["tag"]
+            if "tag" in payload:
+                tag = str(payload["tag"] or "").strip()
+                if len(tag) > MAX_LOG_TAG_LEN:
+                    raise ValueError(f"tag must be at most {MAX_LOG_TAG_LEN} characters")
+            duration_min = self._int_field(payload, "duration_min", int(existing["duration_min"]), 0, 1440)
+            logical_date = existing["logical_date"]
+            if "date" in payload:
+                logical_date = validate_date_str(payload["date"], "date") or logical_date
+            self._conn.execute(
+                "UPDATE day_logs SET text = ?, tag = ?, duration_min = ?, logical_date = ? WHERE id = ?",
+                (text, tag, duration_min, logical_date, log_id),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM day_logs WHERE id = ?", (log_id,)).fetchone()
+        return self._serialize_log(row)
+
+    def delete_log(self, log_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM day_logs WHERE id = ?", (log_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
     def get_today(self, date_override: str | None = None) -> dict[str, Any]:
         settings = self.get_settings()
         info = compute_logical_day(self._now(), settings["timezone"], settings["day_start_hour"])
@@ -881,6 +1007,7 @@ class DayShiftStore:
                         tasks_out.append(self._serialize_task(row, target_date, comp_map))
 
         counters = self.get_counters(target_str)
+        logs = self.get_logs(target_str)
         return {
             "logical_date": target_str,
             "current_logical_date": info.logical_date_str,
@@ -891,6 +1018,7 @@ class DayShiftStore:
             "settings": settings,
             "counters": counters,
             "tasks": tasks_out,
+            "logs": logs,
             "upcoming_count": upcoming_count,
         }
 
@@ -1332,10 +1460,17 @@ class DayShiftStore:
                 "FROM counter_entries WHERE logical_date BETWEEN ? AND ? GROUP BY counter_id, logical_date",
                 (start_str, end_str),
             ).fetchall()
+            log_rows = self._conn.execute(
+                "SELECT * FROM day_logs WHERE logical_date BETWEEN ? AND ? ORDER BY logged_at ASC, rowid ASC",
+                (start_str, end_str),
+            ).fetchall()
 
         totals_map: dict[tuple[str, str], int] = {
             (r["counter_id"], r["logical_date"]): int(r["total"]) for r in entry_sums
         }
+        logs_by_day: dict[str, list[dict[str, Any]]] = {}
+        for r in log_rows:
+            logs_by_day.setdefault(r["logical_date"], []).append(self._serialize_log(r))
         items = []
         for offset in range(days):
             d = (start_day + timedelta(days=offset)).isoformat()
@@ -1349,6 +1484,7 @@ class DayShiftStore:
                 }
                 for c in active_counters
             }
+            day_logs = logs_by_day.get(d, [])
             items.append(
                 {
                     "logical_date": d,
@@ -1356,6 +1492,8 @@ class DayShiftStore:
                     "recurring_done": int(comp_counts.get(d, 0)),
                     "recurring_total": int(rec_total),
                     "oneoff_done": int(oneoff_counts.get(d, 0)),
+                    "logs_count": len(day_logs),
+                    "logs": day_logs,
                 }
             )
         return {"current_logical_date": end_str, "days": items}
@@ -1554,6 +1692,37 @@ def make_handler(store: DayShiftStore, api_token: str | None) -> type[BaseHTTPRe
                                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "entry not found"})
                             else:
                                 self._send_json(HTTPStatus.OK, res)
+                            return
+
+                if method == "GET" and path == "/api/logs":
+                    date_param = qs.get("date", [None])[0]
+                    days_param = qs.get("days", [None])[0]
+                    days_val = int(days_param) if days_param is not None else None
+                    tag_param = qs.get("tag", [None])[0]
+                    self._send_json(HTTPStatus.OK, {"logs": store.get_logs(date_param, days_val, tag_param)})
+                    return
+
+                if method == "POST" and path == "/api/logs":
+                    data = self._read_json()
+                    self._send_json(HTTPStatus.CREATED, store.create_log(data))
+                    return
+
+                if path.startswith("/api/logs/"):
+                    log_id = path[len("/api/logs/") :]
+                    if "/" not in log_id and log_id:
+                        if method == "PATCH":
+                            data = self._read_json()
+                            updated = store.update_log(log_id, data)
+                            if updated is None:
+                                self._send_json(HTTPStatus.NOT_FOUND, {"error": "log not found"})
+                            else:
+                                self._send_json(HTTPStatus.OK, updated)
+                            return
+                        if method == "DELETE":
+                            if store.delete_log(log_id):
+                                self._send_json(HTTPStatus.OK, {"deleted": log_id})
+                            else:
+                                self._send_json(HTTPStatus.NOT_FOUND, {"error": "log not found"})
                             return
 
                 if method == "GET" and path == "/api/settings":
