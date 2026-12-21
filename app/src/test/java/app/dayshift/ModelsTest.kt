@@ -3,6 +3,7 @@ package app.dayshift
 import app.dayshift.data.AppSettings
 import app.dayshift.data.DayPart
 import app.dayshift.data.DayShiftJson
+import app.dayshift.data.DurationLogEntry
 import app.dayshift.data.Subtask
 import app.dayshift.data.TaskGroup
 import app.dayshift.data.TaskItem
@@ -221,6 +222,37 @@ class ModelsTest {
         assertEquals(listOf(TickLogEntry("2026-12-17", "15:01"), TickLogEntry("2026-12-15", null)), task.tickLog)
         val back = DayShiftJson.parseTask(org.json.JSONObject(DayShiftJson.toJson(
             app.dayshift.data.DaySnapshot("2026-12-17", "2026-12-17", true, false, "", AppSettings(), emptyList(), listOf(task))
+        )).getJSONArray("tasks").getJSONObject(0))
+        assertEquals(task, back)
+    }
+
+    @Test
+    fun parsesAndFormatsTaskDurations() {
+        val task = DayShiftJson.parseTask(
+            org.json.JSONObject(
+                """
+                {"id": "r", "title": "Room cleaning", "repeat_rule": "daily",
+                 "completed": true, "duration_min": 25,
+                 "durations": {"avg": 23, "total": 45, "samples": 2,
+                   "log": [{"date": "2026-12-21", "duration_min": 25}, {"date": "2026-12-14", "duration_min": 20}]}}
+                """
+            )
+        )
+        assertEquals(25, task.durationMin)
+        assertEquals(23, task.avgDurationMin)
+        assertEquals(45, task.totalDurationMin)
+        assertEquals(2, task.durationSamples)
+        assertEquals(
+            listOf(DurationLogEntry("2026-12-21", 25), DurationLogEntry("2026-12-14", 20)),
+            task.durationLog,
+        )
+        assertEquals("25m", DayShiftJson.formatDuration(25))
+        assertEquals("1h", DayShiftJson.formatDuration(60))
+        assertEquals("1h 15m", DayShiftJson.formatDuration(75))
+        assertEquals("", DayShiftJson.formatDuration(0))
+
+        val back = DayShiftJson.parseTask(org.json.JSONObject(DayShiftJson.toJson(
+            app.dayshift.data.DaySnapshot("2026-12-21", "2026-12-21", true, false, "", AppSettings(), emptyList(), listOf(task))
         )).getJSONArray("tasks").getJSONObject(0))
         assertEquals(task, back)
     }

@@ -92,6 +92,7 @@ fun DayShiftRoot(
     var addingTask by remember { mutableStateOf(false) }
     var newTaskPart by remember { mutableStateOf(DayPart.ANYTIME) }
     var editingTask by remember { mutableStateOf<TaskItem?>(null) }
+    var timingTask by remember { mutableStateOf<TaskItem?>(null) }
     var showCreateCounter by remember { mutableStateOf(false) }
     var editingCounter by remember { mutableStateOf<CounterItem?>(null) }
     var loggingCounter by remember { mutableStateOf<CounterItem?>(null) }
@@ -142,6 +143,7 @@ fun DayShiftRoot(
                     addingTask = true
                 },
                 onEditTask = { editingTask = it },
+                onLogDuration = { timingTask = it },
                 onCreateCounter = { showCreateCounter = true },
                 onEditCounter = { editingCounter = it },
                 onLogCounter = { loggingCounter = it },
@@ -180,6 +182,17 @@ fun DayShiftRoot(
                 onDelete = {
                     vm.deleteTask(task.id)
                     editingTask = null
+                },
+            )
+        }
+
+        timingTask?.let { task ->
+            TaskDurationDialog(
+                task = task,
+                onDismiss = { timingTask = null },
+                onSave = { mins ->
+                    vm.setTaskDuration(task, mins)
+                    timingTask = null
                 },
             )
         }
@@ -261,6 +274,7 @@ private fun TodayScreen(
     onOpenSettings: () -> Unit,
     onAddTask: (DayPart) -> Unit,
     onEditTask: (TaskItem) -> Unit,
+    onLogDuration: (TaskItem) -> Unit,
     onCreateCounter: () -> Unit,
     onEditCounter: (CounterItem) -> Unit,
     onLogCounter: (CounterItem) -> Unit,
@@ -489,6 +503,7 @@ private fun TodayScreen(
                             onToggle = { vm.toggleTask(it) },
                             onToggleSubtask = { task, sub -> vm.toggleSubtask(task, sub) },
                             onEdit = onEditTask,
+                            onLogDuration = onLogDuration,
                         )
                     }
                 }
@@ -851,6 +866,7 @@ private fun GroupCard(
     onToggle: (TaskItem) -> Unit,
     onToggleSubtask: (TaskItem, Subtask) -> Unit,
     onEdit: (TaskItem) -> Unit,
+    onLogDuration: (TaskItem) -> Unit,
 ) {
     val accentColor = DSColors.Accent
     Card(
@@ -911,6 +927,7 @@ private fun GroupCard(
                         onToggle = { onToggle(task) },
                         onToggleSubtask = { onToggleSubtask(task, it) },
                         onEdit = { onEdit(task) },
+                        onLogDuration = { onLogDuration(task) },
                     )
                 }
             }
@@ -927,6 +944,7 @@ private fun TaskRow(
     onToggle: () -> Unit,
     onToggleSubtask: (Subtask) -> Unit,
     onEdit: () -> Unit,
+    onLogDuration: () -> Unit,
 ) {
     val ringColor = when {
         task.completed -> accentColor
@@ -968,9 +986,21 @@ private fun TaskRow(
                     fontSize = 15.sp,
                     textDecoration = if (task.completed) TextDecoration.LineThrough else TextDecoration.None,
                 )
-                if (waitingLabel != null || doneTime != null) {
+                val durationLabel = if (task.completed && task.durationMin > 0) {
+                    DayShiftJson.formatDuration(task.durationMin)
+                } else {
+                    null
+                }
+                val statusText = when {
+                    waitingLabel != null -> "⏳ $waitingLabel"
+                    durationLabel != null && doneTime != null -> "✓ $durationLabel · ticked $doneTime"
+                    durationLabel != null -> "✓ $durationLabel"
+                    doneTime != null -> "✓ ticked $doneTime"
+                    else -> null
+                }
+                if (statusText != null) {
                     Text(
-                        text = waitingLabel?.let { "⏳ $it" } ?: "✓ ticked $doneTime",
+                        text = statusText,
                         color = if (waitingLabel != null) DSColors.Amber else accentColor,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
@@ -988,6 +1018,25 @@ private fun TaskRow(
                         fontSize = 12.sp,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            if (!task.isWaiting || task.completed) {
+                Spacer(Modifier.width(6.dp))
+                val hasDuration = task.completed && task.durationMin > 0
+                Surface(
+                    color = if (hasDuration) DSColors.Amber.copy(alpha = 0.16f) else DSColors.CardElevated,
+                    shape = RoundedCornerShape(6.dp),
+                    border = if (hasDuration) BorderStroke(1.dp, DSColors.Amber.copy(alpha = 0.45f)) else null,
+                    modifier = Modifier.clickable(onClick = onLogDuration),
+                ) {
+                    Text(
+                        if (hasDuration) DayShiftJson.formatDuration(task.durationMin) else "⏱",
+                        color = if (hasDuration) DSColors.Amber else DSColors.Muted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                     )
                 }
             }
@@ -1087,6 +1136,28 @@ private fun TaskProgress(task: TaskItem) {
                 task.maxPerWeek.takeIf { it > 0 }?.let { "max $it× in 7 days" },
             )
             Text(rules.joinToString(", ").replaceFirstChar { it.uppercase() }, color = DSColors.Amber, fontSize = 12.sp)
+        }
+        if (task.avgDurationMin != null) {
+            Text(
+                "Avg time: ~${DayShiftJson.formatDuration(task.avgDurationMin)} " +
+                    "(from ${task.durationSamples} ${if (task.durationSamples == 1) "log" else "logs"})",
+                color = DSColors.Amber,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+        if (task.durationLog.isNotEmpty()) {
+            Text(
+                "Times: " + task.durationLog.joinToString(" · ") { e ->
+                    val day = runCatching {
+                        java.time.LocalDate.parse(e.date)
+                            .format(java.time.format.DateTimeFormatter.ofPattern("EEE d", java.util.Locale.US))
+                    }.getOrDefault(e.date)
+                    "$day ${DayShiftJson.formatDuration(e.durationMin)}"
+                },
+                color = DSColors.Muted,
+                fontSize = 11.sp,
+            )
         }
         if (task.usualTickTime != null) {
             Text(
@@ -1312,6 +1383,98 @@ private fun TaskEditorDialog(
             Row {
                 if (onDelete != null) {
                     TextButton(onClick = onDelete) { Text("Delete", color = DSColors.Red) }
+                }
+                TextButton(onClick = onDismiss) { Text("Cancel", color = DSColors.Muted) }
+            }
+        },
+    )
+}
+
+@Composable
+private fun TaskDurationDialog(
+    task: TaskItem,
+    onDismiss: () -> Unit,
+    onSave: (durationMin: Int) -> Unit,
+) {
+    var durationText by remember(task.id, task.durationMin) {
+        mutableStateOf(if (task.completed && task.durationMin > 0) task.durationMin.toString() else "")
+    }
+    val basePresets = listOf(5, 10, 15, 20, 30, 45, 60, 90)
+    val presets = remember(task.avgDurationMin) {
+        val avg = task.avgDurationMin
+        if (avg != null && avg > 0 && avg !in basePresets) listOf(avg) + basePresets else basePresets
+    }
+    val parsedMin = durationText.trim().toIntOrNull()
+    val canSave = parsedMin != null && parsedMin in 1..1440
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = DSColors.Card,
+        title = { Text("Time spent", color = DSColors.Text) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    task.title,
+                    color = DSColors.Text,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    if (task.completed) "Optional — log how many minutes it took."
+                    else "Optional — saving also marks this task done.",
+                    color = DSColors.Muted,
+                    fontSize = 12.sp,
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    presets.forEach { mins ->
+                        val active = durationText.trim() == mins.toString()
+                        val isAvg = task.avgDurationMin == mins && mins !in basePresets
+                        Surface(
+                            color = if (active) DSColors.Amber.copy(alpha = 0.22f) else DSColors.CardElevated,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, if (active) DSColors.Amber else DSColors.Border),
+                            modifier = Modifier.clickable {
+                                durationText = if (active) "" else mins.toString()
+                            },
+                        ) {
+                            Text(
+                                (if (isAvg) "~" else "") + DayShiftJson.formatDuration(mins),
+                                color = if (active) DSColors.Amber else DSColors.Muted,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = durationText,
+                    onValueChange = { durationText = it },
+                    label = { Text("Minutes") },
+                    placeholder = { Text("e.g. 20") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { if (canSave) onSave(parsedMin!!) },
+                enabled = canSave,
+            ) {
+                Text(if (task.completed) "Save" else "Done & Save")
+            }
+        },
+        dismissButton = {
+            Row {
+                if (task.completed && task.durationMin > 0) {
+                    TextButton(onClick = { onSave(0) }) { Text("Clear", color = DSColors.Red) }
                 }
                 TextButton(onClick = onDismiss) { Text("Cancel", color = DSColors.Muted) }
             }

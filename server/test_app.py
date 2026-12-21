@@ -78,7 +78,7 @@ class DayShiftApiTests(unittest.TestCase):
         status, body = self._req("GET", "/health", auth=False)
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
-        self.assertEqual(body["api_version"], 6)
+        self.assertEqual(body["api_version"], 7)
 
         status, _ = self._req("GET", "/api/today", auth=False)
         self.assertEqual(status, 401)
@@ -421,6 +421,78 @@ class DayShiftApiTests(unittest.TestCase):
         self.assertEqual(deleted["deleted"], second["id"])
         status, _ = self._req("DELETE", f"/api/logs/{second['id']}")
         self.assertEqual(status, 404)
+
+    def test_optional_task_duration_recurring_oneoff_and_summary(self) -> None:
+        _, rec = self._req("POST", "/api/tasks", {"title": "Room cleaning", "repeat_rule": "daily"})
+        rid = rec["id"]
+        self.assertEqual(rec["duration_min"], 0)
+        self.assertEqual(rec["durations"], {"avg": None, "total": 0, "samples": 0, "log": []})
+
+        # Complete with duration directly (without passing completed=true explicitly)
+        status, done1 = self._req("POST", f"/api/tasks/{rid}/toggle", {"date": "2026-12-15", "duration_min": 20})
+        self.assertEqual(status, 200)
+        self.assertTrue(done1["completed"])
+        self.assertEqual(done1["duration_min"], 20)
+        self.assertEqual(done1["durations"]["avg"], 20)
+        self.assertEqual(done1["durations"]["samples"], 1)
+
+        # Complete today without duration, then attach duration while preserving completed_at
+        _, done2 = self._req("POST", f"/api/tasks/{rid}/toggle")
+        self.assertTrue(done2["completed"])
+        self.assertEqual(done2["duration_min"], 0)
+        first_at = done2["completed_at"]
+
+        status, timed2 = self._req("POST", f"/api/tasks/{rid}/toggle", {"completed": True, "duration_min": 30})
+        self.assertEqual(status, 200)
+        self.assertTrue(timed2["completed"])
+        self.assertEqual(timed2["completed_at"], first_at)
+        self.assertEqual(timed2["duration_min"], 30)
+        self.assertEqual(timed2["durations"]["avg"], 25)
+        self.assertEqual(timed2["durations"]["total"], 50)
+        self.assertEqual(timed2["durations"]["samples"], 2)
+        self.assertEqual(
+            timed2["durations"]["log"],
+            [
+                {"date": "2026-12-16", "duration_min": 30},
+                {"date": "2026-12-15", "duration_min": 20},
+            ],
+        )
+
+        # Clear duration on today's completion (stays completed)
+        _, cleared = self._req("POST", f"/api/tasks/{rid}/toggle", {"completed": True, "duration_min": 0})
+        self.assertTrue(cleared["completed"])
+        self.assertEqual(cleared["duration_min"], 0)
+        self.assertEqual(cleared["durations"]["samples"], 1)
+
+        # Re-set today's duration to 35 for summary check
+        self._req("POST", f"/api/tasks/{rid}/toggle", {"duration_min": 35})
+
+        # One-off task with duration
+        _, oneoff = self._req("POST", "/api/tasks", {"title": "Clean filter", "repeat_rule": "none"})
+        oid = oneoff["id"]
+        _, o_done = self._req("POST", f"/api/tasks/{oid}/toggle", {"duration_min": 45})
+        self.assertTrue(o_done["completed"])
+        self.assertEqual(o_done["duration_min"], 45)
+        self.assertEqual(o_done["durations"]["avg"], 45)
+
+        # Summary aggregates both recurring and one-off task durations
+        _, summary = self._req("GET", "/api/summary?days=2")
+        by_day = {d["logical_date"]: d for d in summary["days"]}
+        self.assertEqual(by_day["2026-12-15"]["task_duration_min"], 20)
+        self.assertEqual(by_day["2026-12-16"]["task_duration_min"], 80)
+        self.assertEqual(len(by_day["2026-12-16"]["task_durations"]), 2)
+
+        # Uncompleting resets duration to 0
+        _, o_reopen = self._req("POST", f"/api/tasks/{oid}/toggle", {"completed": False})
+        self.assertFalse(o_reopen["completed"])
+        self.assertEqual(o_reopen["duration_min"], 0)
+        self.assertEqual(o_reopen["durations"]["samples"], 0)
+
+        # Validation
+        status, _ = self._req("POST", f"/api/tasks/{rid}/toggle", {"duration_min": -1})
+        self.assertEqual(status, 400)
+        status, _ = self._req("POST", f"/api/tasks/{rid}/toggle", {"duration_min": 1441})
+        self.assertEqual(status, 400)
 
 
 if __name__ == "__main__":

@@ -42,7 +42,7 @@ MAX_SUBTASKS = 50
 MAX_LOG_TEXT_LEN = 2000
 MAX_LOG_TAG_LEN = 40
 RECENT_DAYS = 28
-API_VERSION = 6
+API_VERSION = 7
 # Subtask checks of one-off tasks don't depend on the day: they use this key instead of a date.
 ONE_OFF_CHECK_KEY = ""
 
@@ -189,6 +189,7 @@ class DayShiftStore:
                 archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0, 1)),
                 completed_date TEXT,
                 completed_at TEXT,
+                duration_min INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -197,6 +198,7 @@ class DayShiftStore:
                 task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
                 logical_date TEXT NOT NULL,
                 completed_at TEXT NOT NULL,
+                duration_min INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (task_id, logical_date)
             );
 
@@ -278,6 +280,12 @@ class DayShiftStore:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN min_gap_days INTEGER NOT NULL DEFAULT 0")
         if "max_per_week" not in cols:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN max_per_week INTEGER NOT NULL DEFAULT 0")
+        # v1.4: optional per-task completion duration in minutes (0 = not logged)
+        if "duration_min" not in cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN duration_min INTEGER NOT NULL DEFAULT 0")
+        comp_cols = self._table_columns("task_completions")
+        if "duration_min" not in comp_cols:
+            self._conn.execute("ALTER TABLE task_completions ADD COLUMN duration_min INTEGER NOT NULL DEFAULT 0")
 
         # Merge the old "before_sleep" section into the single task list, once:
         # renumber sort_order so former before-sleep tasks come after the others.
@@ -432,7 +440,7 @@ class DayShiftStore:
         created_on = date.fromisoformat(row["created_at"][:10])
 
         rows = self._conn.execute(
-            "SELECT logical_date, completed_at FROM task_completions WHERE task_id = ? ORDER BY logical_date DESC",
+            "SELECT logical_date, completed_at, duration_min FROM task_completions WHERE task_id = ? ORDER BY logical_date DESC",
             (task_id,),
         ).fetchall()
         all_dates = {date.fromisoformat(r["logical_date"]) for r in rows}
@@ -501,6 +509,22 @@ class DayShiftStore:
             "available": available,
             "available_on": available_on,
             "ticked_times": self._ticked_times(usual_time, samples, tick_log),
+            "durations": self._duration_stats(rows),
+        }
+
+    @staticmethod
+    def _duration_stats(rows: list[sqlite3.Row]) -> dict[str, Any]:
+        """Optional logged durations (minutes) across completions of a recurring task."""
+        timed = [(r["logical_date"], int(r["duration_min"] or 0)) for r in rows if int(r["duration_min"] or 0) > 0]
+        if not timed:
+            return {"avg": None, "total": 0, "samples": 0, "log": []}
+        total = sum(m for _, m in timed)
+        samples = len(timed)
+        return {
+            "avg": round(total / samples),
+            "total": total,
+            "samples": samples,
+            "log": [{"date": d, "duration_min": m} for d, m in timed[:DONE_LOG_SIZE]],
         }
 
     @staticmethod
@@ -569,22 +593,36 @@ class DayShiftStore:
         self,
         row: sqlite3.Row,
         target_date: date,
-        completion_map: dict[str, str],
+        completion_map: dict[str, tuple[str, int]],
     ) -> dict[str, Any]:
         repeat_rule = row["repeat_rule"]
         repeat_days = self._parse_repeat_days(row["repeat_days"])
         is_recurring = repeat_rule != "none"
         if is_recurring:
-            completed_at = completion_map.get(row["id"])
-            completed = completed_at is not None
+            comp = completion_map.get(row["id"])
+            completed_at = comp[0] if comp else None
+            duration_min = comp[1] if comp else 0
+            completed = comp is not None
             stats = self._task_stats(row, target_date)
         else:
             completed = row["completed_date"] is not None
             completed_at = row["completed_at"]
+            duration_min = int(row["duration_min"] or 0) if completed else 0
+            oneoff_durations = (
+                {
+                    "avg": duration_min,
+                    "total": duration_min,
+                    "samples": 1,
+                    "log": [{"date": row["completed_date"], "duration_min": duration_min}],
+                }
+                if completed and duration_min > 0
+                else {"avg": None, "total": 0, "samples": 0, "log": []}
+            )
             stats = {
                 "streak": 0, "best_streak": 0, "total_done": 1 if completed else 0, "recent": "",
                 "available": True, "available_on": None,
                 "ticked_times": self._ticked_times(None, 0, []),
+                "durations": oneoff_durations,
             }
         check_key = target_date.isoformat() if is_recurring else ONE_OFF_CHECK_KEY
         return {
@@ -606,6 +644,7 @@ class DayShiftStore:
             "completed": completed,
             "completed_date": target_date.isoformat() if (is_recurring and completed) else row["completed_date"],
             "completed_at": completed_at,
+            "duration_min": duration_min,
             **stats,
             "subtasks": self._subtasks_for(row["id"], check_key),
             "created_at": row["created_at"],
@@ -977,10 +1016,10 @@ class DayShiftStore:
                 """
             ).fetchall()
             comp_rows = self._conn.execute(
-                "SELECT task_id, completed_at FROM task_completions WHERE logical_date = ?",
+                "SELECT task_id, completed_at, duration_min FROM task_completions WHERE logical_date = ?",
                 (target_str,),
             ).fetchall()
-            comp_map = {r["task_id"]: r["completed_at"] for r in comp_rows}
+            comp_map = {r["task_id"]: (r["completed_at"], int(r["duration_min"] or 0)) for r in comp_rows}
 
             tasks_out: list[dict[str, Any]] = []
             upcoming_count = 0
@@ -1030,10 +1069,10 @@ class DayShiftStore:
                 f"SELECT * FROM tasks {where} ORDER BY priority DESC, is_recurring DESC, sort_order ASC, created_at ASC"
             ).fetchall()
             comp_rows = self._conn.execute(
-                "SELECT task_id, completed_at FROM task_completions WHERE logical_date = ?",
+                "SELECT task_id, completed_at, duration_min FROM task_completions WHERE logical_date = ?",
                 (info.logical_date_str,),
             ).fetchall()
-            comp_map = {r["task_id"]: r["completed_at"] for r in comp_rows}
+            comp_map = {r["task_id"]: (r["completed_at"], int(r["duration_min"] or 0)) for r in comp_rows}
             return [self._serialize_task(r, info.logical_date, comp_map) for r in rows]
 
     def _normalize_repeat(self, payload: dict[str, Any], existing_rule: str = "none", existing_days: list[int] | None = None) -> tuple[str, list[int], int]:
@@ -1209,10 +1248,10 @@ class DayShiftStore:
             if row is None:
                 return None
             comp = self._conn.execute(
-                "SELECT completed_at FROM task_completions WHERE task_id = ? AND logical_date = ?",
+                "SELECT completed_at, duration_min FROM task_completions WHERE task_id = ? AND logical_date = ?",
                 (task_id, target_str),
             ).fetchone()
-            comp_map = {task_id: comp["completed_at"]} if comp else {}
+            comp_map = {task_id: (comp["completed_at"], int(comp["duration_min"] or 0))} if comp else {}
             return self._serialize_task(row, date.fromisoformat(target_str), comp_map)
 
     @staticmethod
@@ -1372,11 +1411,15 @@ class DayShiftStore:
         task_id: str,
         date_override: str | None = None,
         desired_completed: bool | None = None,
+        duration_min: int | None = None,
     ) -> dict[str, Any] | None:
         info = self.current_day_info()
         target_str = validate_date_str(date_override, "date") or info.logical_date_str
         target_date = date.fromisoformat(target_str)
         now_iso = utc_now_iso(self._now())
+        if duration_min is not None:
+            if isinstance(duration_min, bool) or not isinstance(duration_min, int) or not (0 <= duration_min <= 1440):
+                raise ValueError("duration_min must be an integer 0..1440")
 
         with self._lock:
             row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -1385,15 +1428,24 @@ class DayShiftStore:
 
             if row["repeat_rule"] != "none":
                 existing = self._conn.execute(
-                    "SELECT completed_at FROM task_completions WHERE task_id = ? AND logical_date = ?",
+                    "SELECT completed_at, duration_min FROM task_completions WHERE task_id = ? AND logical_date = ?",
                     (task_id, target_str),
                 ).fetchone()
                 currently_done = existing is not None
-                new_done = (not currently_done) if desired_completed is None else bool(desired_completed)
+                if desired_completed is None:
+                    new_done = True if duration_min is not None else (not currently_done)
+                else:
+                    new_done = bool(desired_completed)
                 if new_done and not currently_done:
                     self._conn.execute(
-                        "INSERT INTO task_completions (task_id, logical_date, completed_at) VALUES (?, ?, ?)",
-                        (task_id, target_str, now_iso),
+                        "INSERT INTO task_completions (task_id, logical_date, completed_at, duration_min) "
+                        "VALUES (?, ?, ?, ?)",
+                        (task_id, target_str, now_iso, duration_min or 0),
+                    )
+                elif new_done and currently_done and duration_min is not None:
+                    self._conn.execute(
+                        "UPDATE task_completions SET duration_min = ? WHERE task_id = ? AND logical_date = ?",
+                        (duration_min, task_id, target_str),
                     )
                 elif not new_done and currently_done:
                     self._conn.execute(
@@ -1402,19 +1454,28 @@ class DayShiftStore:
                     )
                 self._conn.commit()
                 comp = self._conn.execute(
-                    "SELECT completed_at FROM task_completions WHERE task_id = ? AND logical_date = ?",
+                    "SELECT completed_at, duration_min FROM task_completions WHERE task_id = ? AND logical_date = ?",
                     (task_id, target_str),
                 ).fetchone()
-                comp_map = {task_id: comp["completed_at"]} if comp else {}
+                comp_map = {task_id: (comp["completed_at"], int(comp["duration_min"] or 0))} if comp else {}
                 return self._serialize_task(row, target_date, comp_map)
             else:
                 currently_done = row["completed_date"] is not None
-                new_done = (not currently_done) if desired_completed is None else bool(desired_completed)
-                comp_date = target_str if new_done else None
-                comp_at = now_iso if new_done else None
+                if desired_completed is None:
+                    new_done = True if duration_min is not None else (not currently_done)
+                else:
+                    new_done = bool(desired_completed)
+                if new_done:
+                    comp_date = row["completed_date"] or target_str
+                    comp_at = row["completed_at"] or now_iso
+                    dur = duration_min if duration_min is not None else (int(row["duration_min"] or 0) if currently_done else 0)
+                else:
+                    comp_date = None
+                    comp_at = None
+                    dur = 0
                 self._conn.execute(
-                    "UPDATE tasks SET completed_date = ?, completed_at = ?, updated_at = ? WHERE id = ?",
-                    (comp_date, comp_at, now_iso, task_id),
+                    "UPDATE tasks SET completed_date = ?, completed_at = ?, duration_min = ?, updated_at = ? WHERE id = ?",
+                    (comp_date, comp_at, dur, now_iso, task_id),
                 )
                 self._conn.commit()
                 updated = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -1464,6 +1525,25 @@ class DayShiftStore:
                 "SELECT * FROM day_logs WHERE logical_date BETWEEN ? AND ? ORDER BY logged_at ASC, rowid ASC",
                 (start_str, end_str),
             ).fetchall()
+            rec_dur_rows = self._conn.execute(
+                """
+                SELECT tc.logical_date, tc.task_id, t.title, tc.duration_min
+                FROM task_completions tc
+                JOIN tasks t ON t.id = tc.task_id
+                WHERE tc.logical_date BETWEEN ? AND ? AND tc.duration_min > 0
+                ORDER BY tc.completed_at ASC
+                """,
+                (start_str, end_str),
+            ).fetchall()
+            oneoff_dur_rows = self._conn.execute(
+                """
+                SELECT completed_date AS logical_date, id AS task_id, title, duration_min
+                FROM tasks
+                WHERE repeat_rule = 'none' AND completed_date BETWEEN ? AND ? AND duration_min > 0
+                ORDER BY completed_at ASC
+                """,
+                (start_str, end_str),
+            ).fetchall()
 
         totals_map: dict[tuple[str, str], int] = {
             (r["counter_id"], r["logical_date"]): int(r["total"]) for r in entry_sums
@@ -1471,6 +1551,11 @@ class DayShiftStore:
         logs_by_day: dict[str, list[dict[str, Any]]] = {}
         for r in log_rows:
             logs_by_day.setdefault(r["logical_date"], []).append(self._serialize_log(r))
+        task_durs_by_day: dict[str, list[dict[str, Any]]] = {}
+        for r in [*rec_dur_rows, *oneoff_dur_rows]:
+            task_durs_by_day.setdefault(r["logical_date"], []).append(
+                {"task_id": r["task_id"], "title": r["title"], "duration_min": int(r["duration_min"])}
+            )
         items = []
         for offset in range(days):
             d = (start_day + timedelta(days=offset)).isoformat()
@@ -1485,6 +1570,7 @@ class DayShiftStore:
                 for c in active_counters
             }
             day_logs = logs_by_day.get(d, [])
+            day_task_durs = task_durs_by_day.get(d, [])
             items.append(
                 {
                     "logical_date": d,
@@ -1492,6 +1578,8 @@ class DayShiftStore:
                     "recurring_done": int(comp_counts.get(d, 0)),
                     "recurring_total": int(rec_total),
                     "oneoff_done": int(oneoff_counts.get(d, 0)),
+                    "task_duration_min": sum(e["duration_min"] for e in day_task_durs),
+                    "task_durations": day_task_durs,
                     "logs_count": len(day_logs),
                     "logs": day_logs,
                 }
@@ -1583,7 +1671,8 @@ def make_handler(store: DayShiftStore, api_token: str | None) -> type[BaseHTTPRe
                     if len(rest) == 2 and rest[1] == "toggle" and method == "POST":
                         data = self._read_json()
                         desired = data.get("completed") if "completed" in data else None
-                        updated = store.toggle_task(task_id, data.get("date"), desired)
+                        duration_min = data.get("duration_min") if "duration_min" in data else None
+                        updated = store.toggle_task(task_id, data.get("date"), desired, duration_min)
                         if updated is None:
                             self._send_json(HTTPStatus.NOT_FOUND, {"error": "task not found"})
                         else:

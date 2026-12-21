@@ -131,7 +131,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val snap = snapshot ?: return
         val newCompleted = !task.completed
         val optimistic = snap.copy(
-            tasks = snap.tasks.map { if (it.id == task.id) it.copy(completed = newCompleted) else it }
+            tasks = snap.tasks.map {
+                if (it.id == task.id) {
+                    it.copy(
+                        completed = newCompleted,
+                        durationMin = if (newCompleted) it.durationMin else 0,
+                    )
+                } else {
+                    it
+                }
+            }
         )
         snapshot = optimistic
         if (optimistic.isToday) {
@@ -146,6 +155,40 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 refresh(selectedDate)
             }.onFailure { err ->
                 errorMessage = err.message ?: "Failed to update task"
+                refresh(selectedDate)
+            }
+        }
+    }
+
+    /** Logs (or clears with 0) optional minutes spent on a task; marks an open task completed. */
+    fun setTaskDuration(task: TaskItem, durationMin: Int) {
+        val snap = snapshot ?: return
+        val cleanMin = durationMin.coerceIn(0, 1440)
+        val optimistic = snap.copy(
+            tasks = snap.tasks.map {
+                if (it.id == task.id) it.copy(completed = true, durationMin = cleanMin) else it
+            }
+        )
+        snapshot = optimistic
+        if (optimistic.isToday) {
+            store.saveTodaySnapshot(optimistic)
+            DayShiftWidgetProvider.refreshWidgets(getApplication())
+        }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    api().toggleTask(
+                        task.id,
+                        date = snap.logicalDate,
+                        completed = true,
+                        durationMin = cleanMin,
+                    )
+                }
+            }
+            res.onSuccess {
+                refresh(selectedDate)
+            }.onFailure { err ->
+                errorMessage = err.message ?: "Failed to save duration"
                 refresh(selectedDate)
             }
         }

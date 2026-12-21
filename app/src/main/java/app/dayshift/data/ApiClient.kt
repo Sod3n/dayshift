@@ -102,10 +102,16 @@ class ApiClient(
         return DayShiftJson.parseTask(JSONObject(request("POST", "/api/subtasks/$id/toggle", body)))
     }
 
-    fun toggleTask(id: String, date: String? = null, completed: Boolean? = null): TaskItem {
+    fun toggleTask(
+        id: String,
+        date: String? = null,
+        completed: Boolean? = null,
+        durationMin: Int? = null,
+    ): TaskItem {
         val body = JSONObject().apply {
             if (!date.isNullOrBlank()) put("date", date)
             if (completed != null) put("completed", completed)
+            if (durationMin != null) put("duration_min", durationMin)
         }
         return DayShiftJson.parseTask(JSONObject(request("POST", "/api/tasks/$id/toggle", body)))
     }

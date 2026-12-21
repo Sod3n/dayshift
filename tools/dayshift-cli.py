@@ -145,10 +145,11 @@ def main() -> None:
     p_edit.add_argument("--min-gap", type=int, help="Recurring: days that must pass since last done (0 = off)")
     p_edit.add_argument("--max-week", type=int, help="Recurring: at most this many times in 7 days (0 = off)")
 
-    p_toggle = sub.add_parser("toggle", help="Toggle task completion")
+    p_toggle = sub.add_parser("toggle", help="Toggle task completion (optionally with minutes spent)")
     p_toggle.add_argument("id")
     p_toggle.add_argument("--date")
     p_toggle.add_argument("--done", choices=["true", "false"])
+    p_toggle.add_argument("--min", dest="duration_min", type=int, help="Optional minutes spent (0..1440; 0 clears)")
 
     p_del = sub.add_parser("del-task", help="Delete a task")
     p_del.add_argument("id")
@@ -276,6 +277,8 @@ def main() -> None:
             body["date"] = args.date
         if args.done is not None:
             body["completed"] = args.done == "true"
+        if args.duration_min is not None:
+            body["duration_min"] = args.duration_min
         res = api_call("POST", f"/api/tasks/{args.id}/toggle", body)
     elif args.cmd == "del-task":
         res = api_call("DELETE", f"/api/tasks/{args.id}")

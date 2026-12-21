@@ -25,6 +25,9 @@ data class Subtask(
  *  done (a shower before sleep may be ticked the next morning). */
 data class TickLogEntry(val date: String, val time: String?)
 
+/** One timed completion of a task for [date], in minutes. */
+data class DurationLogEntry(val date: String, val durationMin: Int)
+
 /** Where a task sits in the day. [key] is the server's time_of_day; ANYTIME ("") isn't tied to a time. */
 enum class DayPart(val key: String, val label: String) {
     MORNING("morning", "Morning"),
@@ -85,6 +88,12 @@ data class TaskItem(
     val sortOrder: Int = 0,
     val completed: Boolean = false,
     val completedAt: String? = null,
+    /** Optional logged duration (minutes) for this task's completion on the shown day; 0 = not logged. */
+    val durationMin: Int = 0,
+    val avgDurationMin: Int? = null,
+    val totalDurationMin: Int = 0,
+    val durationSamples: Int = 0,
+    val durationLog: List<DurationLogEntry> = emptyList(),
     val streak: Int = 0,
     val bestStreak: Int = 0,
     val totalDone: Int = 0,
@@ -218,6 +227,14 @@ object DayShiftJson {
                 time = e.optString("time", "").takeIf { it.isNotEmpty() && !e.isNull("time") },
             )
         }
+        val durs = obj.optJSONObject("durations") ?: JSONObject()
+        val durLogArr = durs.optJSONArray("log") ?: JSONArray()
+        val durationLog = (0 until durLogArr.length()).mapNotNull { i ->
+            val e = durLogArr.optJSONObject(i) ?: return@mapNotNull null
+            val mins = e.optInt("duration_min", 0)
+            if (mins > 0) DurationLogEntry(date = e.optString("date", ""), durationMin = mins) else null
+        }
+        val avgDuration = if (durs.has("avg") && !durs.isNull("avg")) durs.optInt("avg", 0).takeIf { it > 0 } else null
         val subArr = obj.optJSONArray("subtasks") ?: JSONArray()
         val subtasks = (0 until subArr.length()).map { i ->
             val s = subArr.getJSONObject(i)
@@ -244,6 +261,11 @@ object DayShiftJson {
             sortOrder = obj.optInt("sort_order", 0),
             completed = obj.optBoolean("completed", false),
             completedAt = obj.optString("completed_at", "").takeIf { it.isNotEmpty() && !obj.isNull("completed_at") },
+            durationMin = obj.optInt("duration_min", 0).coerceAtLeast(0),
+            avgDurationMin = avgDuration,
+            totalDurationMin = durs.optInt("total", 0).coerceAtLeast(0),
+            durationSamples = durs.optInt("samples", 0).coerceAtLeast(0),
+            durationLog = durationLog,
             streak = obj.optInt("streak", 0),
             bestStreak = obj.optInt("best_streak", 0),
             totalDone = obj.optInt("total_done", 0),
@@ -402,6 +424,19 @@ object DayShiftJson {
             o.put("sort_order", t.sortOrder)
             o.put("completed", t.completed)
             if (t.completedAt != null) o.put("completed_at", t.completedAt)
+            o.put("duration_min", t.durationMin)
+            val durLogArr = JSONArray()
+            t.durationLog.forEach { e ->
+                durLogArr.put(JSONObject().put("date", e.date).put("duration_min", e.durationMin))
+            }
+            o.put(
+                "durations",
+                JSONObject()
+                    .put("avg", t.avgDurationMin ?: JSONObject.NULL)
+                    .put("total", t.totalDurationMin)
+                    .put("samples", t.durationSamples)
+                    .put("log", durLogArr),
+            )
             o.put("streak", t.streak)
             o.put("best_streak", t.bestStreak)
             o.put("total_done", t.totalDone)
@@ -461,6 +496,14 @@ object DayShiftJson {
             if (at.isBefore(dayStart) || !at.isBefore(dayStart.plusDays(1))) null
             else at.format(DateTimeFormatter.ofPattern("HH:mm", Locale.US))
         }.getOrNull()
+    }
+
+    /** Formats a minute count compactly: 25 -> "25m", 60 -> "1h", 75 -> "1h 15m". */
+    fun formatDuration(minutes: Int): String = when {
+        minutes <= 0 -> ""
+        minutes < 60 -> "${minutes}m"
+        minutes % 60 == 0 -> "${minutes / 60}h"
+        else -> "${minutes / 60}h ${minutes % 60}m"
     }
 
     /** Formats an ISO8601 UTC timestamp into local HH:mm. */

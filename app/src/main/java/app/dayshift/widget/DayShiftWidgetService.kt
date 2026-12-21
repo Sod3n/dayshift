@@ -212,6 +212,7 @@ private class DayShiftTaskListFactory(
 
         val badge = when {
             sub != null -> ""
+            task.completed && task.durationMin > 0 -> DayShiftJson.formatDuration(task.durationMin)
             task.completed && doneTime != null -> doneTime
             task.subtasks.isNotEmpty() && !task.completed -> "${task.subtasksDone}/${task.subtasks.size}"
             task.isRecurring && task.streak >= 2 -> "🔥${task.streak}"
