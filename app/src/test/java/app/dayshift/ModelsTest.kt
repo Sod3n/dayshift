@@ -1,6 +1,7 @@
 package app.dayshift
 
 import app.dayshift.data.AppSettings
+import app.dayshift.data.CounterItem
 import app.dayshift.data.DayPart
 import app.dayshift.data.DayShiftJson
 import app.dayshift.data.DurationLogEntry
@@ -8,6 +9,8 @@ import app.dayshift.data.Subtask
 import app.dayshift.data.TaskGroup
 import app.dayshift.data.TaskItem
 import app.dayshift.data.TickLogEntry
+import app.dayshift.data.foldedCountersSummary
+import app.dayshift.data.formatCompactCount
 import app.dayshift.data.groupTasks
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -255,5 +258,31 @@ class ModelsTest {
             app.dayshift.data.DaySnapshot("2026-12-21", "2026-12-21", true, false, "", AppSettings(), emptyList(), listOf(task))
         )).getJSONArray("tasks").getJSONObject(0))
         assertEquals(task, back)
+    }
+
+    @Test
+    fun formatsCompactWidgetCountersAndFoldedSummary() {
+        assertEquals("0", formatCompactCount(0))
+        assertEquals("250", formatCompactCount(250))
+        assertEquals("1k", formatCompactCount(1000))
+        assertEquals("1.5k", formatCompactCount(1500))
+        assertEquals("2k", formatCompactCount(2000))
+        assertEquals("1250", formatCompactCount(1250))
+        assertEquals("12.5k", formatCompactCount(12500))
+
+        val cal = CounterItem(id = "c", name = "Calories", unit = "kcal", target = 1500, direction = "max", total = 500, remaining = 1000)
+        val water = CounterItem(id = "w", name = "Water", unit = "ml", target = 2000, direction = "min", total = 2000, remaining = 0)
+        val fibre = CounterItem(id = "f", name = "Fibre", unit = "g", target = 25, direction = "min", total = 10, remaining = 15)
+        val energy = CounterItem(id = "e", name = "Day energy (1-3)", unit = "lvl", target = 0, total = 2)
+
+        assertEquals("500/1.5k", cal.compactWidgetValue())
+        assertEquals("2k/2k ml ✓", water.compactWidgetValue())
+        assertEquals("10/25 g", fibre.compactWidgetValue())
+        assertEquals("2 lvl", energy.compactWidgetValue())
+        assertEquals("Day energy", energy.shortName)
+        assertEquals(
+            "Calories 500/1.5k · Water 2k/2k · Fibre 10/25 · Day energy 2",
+            foldedCountersSummary(listOf(cal, water, fibre, energy)),
+        )
     }
 }

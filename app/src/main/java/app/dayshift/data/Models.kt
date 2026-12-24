@@ -162,6 +162,8 @@ data class CounterItem(
     val isMaxLimit: Boolean get() = direction == "max"
     val hasTarget: Boolean get() = target > 0
     val unitSuffix: String get() = if (unit.isNotBlank()) " $unit" else ""
+    /** Strips trailing parenthetical hints like "(1-3)" for tight widget labels. */
+    val shortName: String get() = name.replace(SHORT_NAME_HINT, "").ifBlank { name }
 
     fun progressFraction(): Float =
         if (target > 0) (total.toFloat() / target).coerceIn(0f, 1f) else 0f
@@ -174,7 +176,45 @@ data class CounterItem(
             if (remaining > 0) "$remaining to go" else "Goal reached ✓"
         }
     }
+
+    /** Compact value text for narrow 2-column widget tiles (e.g. "500/1.5k", "0/2k ml", "25/25 g ✓"). */
+    fun compactWidgetValue(): String {
+        val compactUnit = if (unit.isNotBlank() && unit.length <= 3) " $unit" else ""
+        return if (hasTarget) {
+            val doneMark = if (!isMaxLimit && remaining <= 0) " ✓" else ""
+            "${formatCompactCount(total)}/${formatCompactCount(target)}$compactUnit$doneMark"
+        } else {
+            "${formatCompactCount(total)}$unitSuffix"
+        }
+    }
+
+    companion object {
+        private val SHORT_NAME_HINT = Regex("\\s*\\([^)]*\\)$")
+    }
 }
+
+/** Formats large integers compactly for tight widget tiles (e.g. 1500 -> "1.5k", 2000 -> "2k"). */
+fun formatCompactCount(value: Int): String {
+    val abs = kotlin.math.abs(value)
+    if (abs < 1000) return value.toString()
+    val sign = if (value < 0) "-" else ""
+    val whole = abs / 1000
+    val tenths = (abs % 1000) / 100
+    val rem = abs % 100
+    return when {
+        rem == 0 && tenths == 0 -> "${sign}${whole}k"
+        rem == 0 -> "${sign}${whole}.${tenths}k"
+        abs >= 10_000 -> "${sign}${whole}.${tenths}k"
+        else -> value.toString()
+    }
+}
+
+/** Multi-line friendly summary shown when the widget's COUNTERS group is folded. */
+fun foldedCountersSummary(counters: List<CounterItem>): String =
+    counters.joinToString(" · ") { c ->
+        if (c.hasTarget) "${c.shortName} ${formatCompactCount(c.total)}/${formatCompactCount(c.target)}"
+        else "${c.shortName} ${formatCompactCount(c.total)}"
+    }
 
 data class DayLogEntry(
     val id: String,
