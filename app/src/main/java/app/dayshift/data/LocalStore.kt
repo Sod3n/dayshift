@@ -36,7 +36,28 @@ class LocalStore(context: Context) {
 
     fun loadCachedToday(): DaySnapshot? {
         val raw = prefs.getString(KEY_TODAY_JSON, null) ?: return null
-        return runCatching { DayShiftJson.parseDaySnapshot(raw) }.getOrNull()
+        val parsed = runCatching { DayShiftJson.parseDaySnapshot(raw) }.getOrNull() ?: return null
+        return PendingOutboxLogic.applyToSnapshot(parsed, loadPendingActions())
+    }
+
+    // --- Durable pending mutation outbox (serialized with commit() so taps survive process death) ---
+
+    fun loadPendingActions(): List<PendingAction> = synchronized(outboxLock) {
+        PendingOutboxLogic.parse(prefs.getString(KEY_PENDING_OUTBOX, null))
+    }
+
+    fun pendingCount(): Int = loadPendingActions().size
+
+    fun enqueuePendingAction(action: PendingAction): Int = synchronized(outboxLock) {
+        val updated = PendingOutboxLogic.enqueue(loadPendingActions(), action)
+        prefs.edit().putString(KEY_PENDING_OUTBOX, PendingOutboxLogic.serialize(updated)).commit()
+        updated.size
+    }
+
+    fun removePendingAction(id: String): Int = synchronized(outboxLock) {
+        val updated = loadPendingActions().filterNot { it.id == id }
+        prefs.edit().putString(KEY_PENDING_OUTBOX, PendingOutboxLogic.serialize(updated)).commit()
+        updated.size
     }
 
     // --- The widget's shown day: today, or yesterday/tomorrow for ticking a day late or early.
@@ -75,7 +96,9 @@ class LocalStore(context: Context) {
         if (widgetDayOffset() == 0) return loadCachedToday()
         val want = widgetDate() ?: return null
         val raw = prefs.getString(KEY_WIDGET_DAY_JSON, null) ?: return null
-        return runCatching { DayShiftJson.parseDaySnapshot(raw) }.getOrNull()?.takeIf { it.logicalDate == want }
+        val parsed = runCatching { DayShiftJson.parseDaySnapshot(raw) }.getOrNull()?.takeIf { it.logicalDate == want }
+            ?: return null
+        return PendingOutboxLogic.applyToSnapshot(parsed, loadPendingActions())
     }
 
     /** Applies [change] to the widget's shown day (today's cache or the other day's). */
@@ -141,6 +164,7 @@ class LocalStore(context: Context) {
     }
 
     companion object {
+        private val outboxLock = Any()
         private const val PREFS_NAME = "dayshift_prefs"
         private const val KEY_URL = "server_url"
         private const val KEY_TOKEN = "api_token"
@@ -151,6 +175,7 @@ class LocalStore(context: Context) {
         private const val KEY_WIDGET_DAY_JSON = "widget_day_snapshot_json"
         private const val KEY_WIDGET_FLIPPED = "widget_flipped_groups"
         private const val KEY_WIDGET_COUNTERS_FOLDED = "widget_counters_folded"
+        private const val KEY_PENDING_OUTBOX = "pending_outbox_json"
         const val WIDGET_DAY_RESET_MS = 5 * 60 * 1000L
     }
 }

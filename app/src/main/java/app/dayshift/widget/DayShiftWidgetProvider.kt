@@ -15,6 +15,9 @@ import app.dayshift.R
 import app.dayshift.data.ApiClient
 import app.dayshift.data.DayShiftJson
 import app.dayshift.data.LocalStore
+import app.dayshift.data.PendingAction
+import app.dayshift.data.PendingOutboxLogic
+import app.dayshift.data.SyncOutbox
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -93,45 +96,62 @@ class DayShiftWidgetProvider : AppWidgetProvider() {
         val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: return
         val subtaskId = intent.getStringExtra(EXTRA_SUBTASK_ID)
         val shown = store.loadWidgetSnapshot() ?: return
-        val date = shownOtherDate(store)
-        // Send the state we want (not a blind toggle) so double taps can't flip it back
+        val logicalDate = shown.logicalDate
+        // Send the exact desired state + explicit logicalDate so double taps or late retries after 6am can't flip/misplace it
         val before = shown.tasks.firstOrNull { it.id == taskId }
         val wantDone = if (subtaskId != null) {
-            before?.subtasks?.firstOrNull { it.id == subtaskId }?.done?.not()
+            before?.subtasks?.firstOrNull { it.id == subtaskId }?.done?.not() ?: true
         } else {
-            before?.completed?.not()
+            before?.completed?.not() ?: true
         }
+        // Persist synchronously to disk BEFORE returning from onReceive so screen lock / Doze can never drop it
         if (subtaskId != null) {
+            store.enqueuePendingAction(
+                PendingAction(
+                    kind = PendingAction.KIND_TOGGLE_SUBTASK,
+                    logicalDate = logicalDate,
+                    targetId = taskId,
+                    subtaskId = subtaskId,
+                    boolVal = wantDone,
+                ),
+            )
             store.optimisticallyToggleSubtask(taskId, subtaskId)
         } else {
+            store.enqueuePendingAction(
+                PendingAction(
+                    kind = PendingAction.KIND_TOGGLE_TASK,
+                    logicalDate = logicalDate,
+                    targetId = taskId,
+                    boolVal = wantDone,
+                ),
+            )
             store.optimisticallyToggleTask(taskId)
         }
         keepShownDay(context, store)
         refreshWidgets(context)
         inBackground {
-            if (store.isConfigured) {
-                val api = ApiClient(store.serverUrl, store.apiToken)
-                runCatching {
-                    if (subtaskId != null) api.toggleSubtask(subtaskId, date = date, done = wantDone)
-                    else api.toggleTask(taskId, date = date, completed = wantDone)
-                }
-                syncFromServer(context)
-            }
+            syncFromServer(context)
         }
     }
 
     private fun quickAddCounter(context: Context, store: LocalStore, counterId: String, amount: Int) {
         if (amount == 0) return
-        val date = shownOtherDate(store)
+        val shown = store.loadWidgetSnapshot() ?: return
+        val logicalDate = shown.logicalDate
+        store.enqueuePendingAction(
+            PendingAction(
+                kind = PendingAction.KIND_ADD_COUNTER,
+                logicalDate = logicalDate,
+                targetId = counterId,
+                intVal = amount,
+                label = "Quick +$amount",
+            ),
+        )
         store.optimisticallyAddCounterEntry(counterId, amount) ?: return
         keepShownDay(context, store)
         refreshWidgets(context)
         inBackground {
-            if (store.isConfigured) {
-                val api = ApiClient(store.serverUrl, store.apiToken)
-                runCatching { api.addCounterEntry(counterId, amount, "Quick +$amount", date = date) }
-                syncFromServer(context)
-            }
+            syncFromServer(context)
         }
     }
 
@@ -194,17 +214,45 @@ class DayShiftWidgetProvider : AppWidgetProvider() {
                 refreshWidgets(context)
                 return
             }
-            runCatching {
-                val api = ApiClient(store.serverUrl, store.apiToken)
-                val raw = api.getTodayRaw()
-                store.saveTodayRaw(raw)
-                val snap = DayShiftJson.parseDaySnapshot(raw)
+            val res = SyncOutbox.flushAndFetchSnapshot(store, date = null)
+            res.onSuccess { snap ->
                 scheduleNextRollover(context, snap.nextResetAt)
                 if (store.widgetDayOffset() != 0) {
-                    store.widgetDate()?.let { store.saveWidgetDayRaw(api.getTodayRaw(it)) }
+                    store.widgetDate()?.let { otherDate ->
+                        runCatching {
+                            val api = ApiClient(store.serverUrl, store.apiToken)
+                            val otherParsed = DayShiftJson.parseDaySnapshot(api.getTodayRaw(otherDate))
+                            val overlaid = PendingOutboxLogic.applyToSnapshot(otherParsed, store.loadPendingActions())
+                            store.saveWidgetDayRaw(DayShiftJson.toJson(overlaid))
+                        }
+                    }
                 }
             }
+            scheduleOutboxRetry(context, store.pendingCount() > 0)
             refreshWidgets(context)
+        }
+
+        /** Retries queued taps automatically if VPN/network was briefly unavailable. */
+        fun scheduleOutboxRetry(context: Context, hasPending: Boolean) {
+            val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val intent = Intent(context, DayShiftWidgetProvider::class.java).apply {
+                action = ACTION_REFRESH
+            }
+            val pi = PendingIntent.getBroadcast(
+                context,
+                9003,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            if (hasPending) {
+                am.setAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    System.currentTimeMillis() + 60_000L,
+                    pi,
+                )
+            } else {
+                am.cancel(pi)
+            }
         }
 
         fun scheduleNextRollover(context: Context, nextResetIso: String) {
@@ -267,17 +315,19 @@ class DayShiftWidgetProvider : AppWidgetProvider() {
             for (appWidgetId in ids) {
                 val rv = RemoteViews(context.packageName, R.layout.widget_dayshift)
 
+                val pendingCount = store.pendingCount()
                 if (today != null && shownDate != null) {
                     val dateLabel = DayShiftJson.formatLogicalDate(shownDate)
                     val shortDate = dateLabel.substringAfter(", ")
-                    val title = when {
+                    val baseTitle = when {
                         offset < 0 -> "Yesterday, $shortDate"
                         offset > 0 -> "Tomorrow, $shortDate"
                         today.isLateNight -> "$dateLabel · 🌙"
                         else -> dateLabel
                     }
+                    val title = if (pendingCount > 0) "$baseTitle · ⏳$pendingCount" else baseTitle
                     rv.setTextViewText(R.id.widget_date, title)
-                    rv.setTextColor(R.id.widget_date, if (offset != 0) AMBER else TEXT)
+                    rv.setTextColor(R.id.widget_date, if (offset != 0 || pendingCount > 0) AMBER else TEXT)
                     rv.setTextColor(R.id.widget_btn_prev_day, if (offset > -1) MUTED else DIM)
                     rv.setTextColor(R.id.widget_btn_next_day, if (offset < 1) MUTED else DIM)
 

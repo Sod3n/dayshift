@@ -2,17 +2,19 @@ package app.dayshift.ui
 
 import android.app.Application
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.dayshift.BuildConfig
 import app.dayshift.data.ApiClient
-import app.dayshift.data.DayShiftJson
 import app.dayshift.data.DaySnapshot
 import app.dayshift.data.LocalStore
+import app.dayshift.data.PendingAction
 import app.dayshift.data.ScorecardResponse
 import app.dayshift.data.Subtask
+import app.dayshift.data.SyncOutbox
 import app.dayshift.data.TaskDraft
 import app.dayshift.data.TaskItem
 import app.dayshift.data.TimeStatsResponse
@@ -65,6 +67,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var isLoadingScorecard by mutableStateOf(false)
         private set
+    var pendingSyncCount by mutableIntStateOf(store.pendingCount())
+        private set
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -103,25 +107,49 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             isLoading = true
             errorMessage = null
             val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val raw = api().getTodayRaw(dateOverride)
-                    val parsed = DayShiftJson.parseDaySnapshot(raw)
-                    if (dateOverride == null || parsed.isToday) {
-                        store.saveTodayRaw(raw)
-                        DayShiftWidgetProvider.scheduleNextRollover(getApplication(), parsed.nextResetAt)
-                    }
-                    parsed
-                }
+                SyncOutbox.flushAndFetchSnapshot(store, date = dateOverride)
             }
             isLoading = false
+            pendingSyncCount = store.pendingCount()
+            DayShiftWidgetProvider.scheduleOutboxRetry(getApplication(), pendingSyncCount > 0)
             result.onSuccess { snap ->
                 snapshot = snap
+                if (dateOverride == null || snap.isToday) {
+                    DayShiftWidgetProvider.scheduleNextRollover(getApplication(), snap.nextResetAt)
+                }
                 if (snap.isToday) {
                     DayShiftWidgetProvider.refreshWidgets(getApplication())
                 }
                 onSuccess()
             }.onFailure { err ->
-                errorMessage = err.message ?: "Connection failed"
+                errorMessage = if (pendingSyncCount > 0) {
+                    "Offline — $pendingSyncCount change${if (pendingSyncCount == 1) "" else "s"} saved locally and will retry"
+                } else {
+                    err.message ?: "Connection failed"
+                }
+            }
+        }
+    }
+
+    fun syncPendingNow() {
+        refresh(selectedDate)
+    }
+
+    private fun flushOutboxAndRefresh() {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                SyncOutbox.flushAndFetchSnapshot(store, date = selectedDate)
+            }
+            pendingSyncCount = store.pendingCount()
+            DayShiftWidgetProvider.scheduleOutboxRetry(getApplication(), pendingSyncCount > 0)
+            result.onSuccess { snap ->
+                snapshot = snap
+                if (snap.isToday) {
+                    DayShiftWidgetProvider.refreshWidgets(getApplication())
+                }
+            }.onFailure {
+                // Keep optimistic UI & queued action on disk; retry alarm is already scheduled
+                DayShiftWidgetProvider.refreshWidgets(getApplication())
             }
         }
     }
@@ -147,6 +175,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleTask(task: TaskItem) {
         val snap = snapshot ?: return
         val newCompleted = !task.completed
+        pendingSyncCount = store.enqueuePendingAction(
+            PendingAction(
+                kind = PendingAction.KIND_TOGGLE_TASK,
+                logicalDate = snap.logicalDate,
+                targetId = task.id,
+                boolVal = newCompleted,
+            ),
+        )
         val optimistic = snap.copy(
             tasks = snap.tasks.map {
                 if (it.id == task.id) {
@@ -170,23 +206,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             store.saveTodaySnapshot(optimistic)
             DayShiftWidgetProvider.refreshWidgets(getApplication())
         }
-        viewModelScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                runCatching { api().toggleTask(task.id, date = snap.logicalDate, completed = newCompleted) }
-            }
-            res.onSuccess {
-                refresh(selectedDate)
-            }.onFailure { err ->
-                errorMessage = err.message ?: "Failed to update task"
-                refresh(selectedDate)
-            }
-        }
+        flushOutboxAndRefresh()
     }
 
     /** Marks or clears a task as explicitly Skipped / Not Done (✕) on the currently viewed day. */
     fun skipTask(task: TaskItem, desiredSkipped: Boolean? = null) {
         val snap = snapshot ?: return
         val nextSkipped = desiredSkipped ?: !task.skipped
+        pendingSyncCount = store.enqueuePendingAction(
+            PendingAction(
+                kind = PendingAction.KIND_SKIP_TASK,
+                logicalDate = snap.logicalDate,
+                targetId = task.id,
+                boolVal = nextSkipped,
+            ),
+        )
         val optimistic = snap.copy(
             tasks = snap.tasks.map {
                 if (it.id == task.id) {
@@ -206,17 +240,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             store.saveTodaySnapshot(optimistic)
             DayShiftWidgetProvider.refreshWidgets(getApplication())
         }
-        viewModelScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                runCatching { api().skipTask(task.id, date = snap.logicalDate, skipped = nextSkipped) }
-            }
-            res.onSuccess {
-                refresh(selectedDate)
-            }.onFailure { err ->
-                errorMessage = err.message ?: "Failed to update task"
-                refresh(selectedDate)
-            }
-        }
+        flushOutboxAndRefresh()
     }
 
     /** Backfills a single past day for a recurring task: "done", "skipped", or "open". */
@@ -255,9 +279,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setTaskDuration(task: TaskItem, durationMin: Int) {
         val snap = snapshot ?: return
         val cleanMin = durationMin.coerceIn(0, 1440)
+        pendingSyncCount = store.enqueuePendingAction(
+            PendingAction(
+                kind = PendingAction.KIND_TOGGLE_TASK,
+                logicalDate = snap.logicalDate,
+                targetId = task.id,
+                boolVal = true,
+                intVal = cleanMin,
+            ),
+        )
         val optimistic = snap.copy(
             tasks = snap.tasks.map {
-                if (it.id == task.id) it.copy(completed = true, durationMin = cleanMin) else it
+                if (it.id == task.id) it.copy(completed = true, skipped = false, durationMin = cleanMin) else it
             }
         )
         snapshot = optimistic
@@ -265,28 +298,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             store.saveTodaySnapshot(optimistic)
             DayShiftWidgetProvider.refreshWidgets(getApplication())
         }
-        viewModelScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                runCatching {
-                    api().toggleTask(
-                        task.id,
-                        date = snap.logicalDate,
-                        completed = true,
-                        durationMin = cleanMin,
-                    )
-                }
-            }
-            res.onSuccess {
-                refresh(selectedDate)
-            }.onFailure { err ->
-                errorMessage = err.message ?: "Failed to save duration"
-                refresh(selectedDate)
-            }
-        }
+        flushOutboxAndRefresh()
     }
 
     fun toggleSubtask(task: TaskItem, subtask: Subtask) {
         val snap = snapshot ?: return
+        pendingSyncCount = store.enqueuePendingAction(
+            PendingAction(
+                kind = PendingAction.KIND_TOGGLE_SUBTASK,
+                logicalDate = snap.logicalDate,
+                targetId = task.id,
+                subtaskId = subtask.id,
+                boolVal = !subtask.done,
+            ),
+        )
         val optimistic = snap.copy(
             tasks = snap.tasks.map { if (it.id == task.id) it.withSubtaskToggled(subtask.id) else it }
         )
@@ -295,13 +320,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             store.saveTodaySnapshot(optimistic)
             DayShiftWidgetProvider.refreshWidgets(getApplication())
         }
-        viewModelScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                runCatching { api().toggleSubtask(subtask.id, date = snap.logicalDate, done = !subtask.done) }
-            }
-            res.onFailure { err -> errorMessage = err.message ?: "Failed to update subtask" }
-            refresh(selectedDate)
-        }
+        flushOutboxAndRefresh()
     }
 
     fun createTask(draft: TaskDraft) {
@@ -403,9 +422,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun addCounterEntry(counterId: String, amount: Int, label: String = "") {
         if (amount == 0) return
-        val targetDate = selectedDate ?: snapshot?.logicalDate
-        snapshot?.let { snap ->
-            val updatedCounters = snap.counters.map { c ->
+        val snap = snapshot
+        val targetDate = selectedDate ?: snap?.logicalDate ?: return
+        pendingSyncCount = store.enqueuePendingAction(
+            PendingAction(
+                kind = PendingAction.KIND_ADD_COUNTER,
+                logicalDate = targetDate,
+                targetId = counterId,
+                intVal = amount,
+                label = label.trim(),
+            ),
+        )
+        snap?.let { cur ->
+            val updatedCounters = cur.counters.map { c ->
                 if (c.id == counterId) {
                     val newTotal = c.total + amount
                     c.copy(
@@ -416,23 +445,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     c
                 }
             }
-            val optimistic = snap.copy(counters = updatedCounters)
+            val optimistic = cur.copy(counters = updatedCounters)
             snapshot = optimistic
             if (optimistic.isToday) {
                 store.saveTodaySnapshot(optimistic)
                 DayShiftWidgetProvider.refreshWidgets(getApplication())
             }
         }
-        viewModelScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                runCatching { api().addCounterEntry(counterId, amount, label.trim(), date = targetDate) }
-            }
-            res.onSuccess { refresh(selectedDate) }
-                .onFailure { err ->
-                    errorMessage = err.message ?: "Failed to log entry"
-                    refresh(selectedDate)
-                }
-        }
+        flushOutboxAndRefresh()
     }
 
     fun deleteCounterEntry(entryId: String) {

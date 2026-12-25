@@ -4,6 +4,7 @@ import app.dayshift.data.AppSettings
 import app.dayshift.data.CounterItem
 import app.dayshift.data.DayPart
 import app.dayshift.data.DayShiftJson
+import app.dayshift.data.DaySnapshot
 import app.dayshift.data.DurationLogEntry
 import app.dayshift.data.Subtask
 import app.dayshift.data.TaskGroup
@@ -356,6 +357,77 @@ class ModelsTest {
         assertEquals(listOf("MEXT"), groups.first { it.tier == app.dayshift.data.FocusTier.PUSH }.tasks.map { it.title })
         assertEquals(listOf("Art", "Clean room"), groups.first { it.tier == app.dayshift.data.FocusTier.DELAY }.tasks.map { it.title })
         assertEquals(listOf("Skin care"), groups.first { it.tier == app.dayshift.data.FocusTier.DONE }.tasks.map { it.title })
+    }
+
+    @Test
+    fun pendingOutboxRoundTripsCoalescesAndOverlaysStaleSnapshot() {
+        val a1 = app.dayshift.data.PendingAction(
+            kind = app.dayshift.data.PendingAction.KIND_TOGGLE_TASK,
+            logicalDate = "2026-12-24",
+            targetId = "skin",
+            boolVal = true,
+        )
+        val a2 = app.dayshift.data.PendingAction(
+            kind = app.dayshift.data.PendingAction.KIND_TOGGLE_TASK,
+            logicalDate = "2026-12-24",
+            targetId = "skin",
+            boolVal = false,
+        )
+        val a3 = app.dayshift.data.PendingAction(
+            kind = app.dayshift.data.PendingAction.KIND_TOGGLE_TASK,
+            logicalDate = "2026-12-24",
+            targetId = "skin",
+            boolVal = true,
+        )
+        val c1 = app.dayshift.data.PendingAction(
+            kind = app.dayshift.data.PendingAction.KIND_ADD_COUNTER,
+            logicalDate = "2026-12-24",
+            targetId = "water",
+            intVal = 250,
+            label = "Quick +250",
+        )
+        val c2 = app.dayshift.data.PendingAction(
+            kind = app.dayshift.data.PendingAction.KIND_ADD_COUNTER,
+            logicalDate = "2026-12-24",
+            targetId = "water",
+            intVal = 250,
+            label = "Quick +250",
+        )
+        var q = emptyList<app.dayshift.data.PendingAction>()
+        q = app.dayshift.data.PendingOutboxLogic.enqueue(q, a1)
+        q = app.dayshift.data.PendingOutboxLogic.enqueue(q, a2)
+        q = app.dayshift.data.PendingOutboxLogic.enqueue(q, a3)
+        q = app.dayshift.data.PendingOutboxLogic.enqueue(q, c1)
+        q = app.dayshift.data.PendingOutboxLogic.enqueue(q, c2)
+
+        // Task toggle coalesced to 1 latest action, while both counter quick-adds were preserved
+        assertEquals(3, q.size)
+        val roundTripped = app.dayshift.data.PendingOutboxLogic.parse(app.dayshift.data.PendingOutboxLogic.serialize(q))
+        assertEquals(3, roundTripped.size)
+        assertTrue(roundTripped[0].boolVal)
+
+        // Applying queued actions onto a stale server snapshot keeps skin care checked and water +500
+        val stale = DaySnapshot(
+            logicalDate = "2026-12-24",
+            currentLogicalDate = "2026-12-24",
+            isToday = true,
+            isLateNight = false,
+            nextResetAt = "",
+            settings = AppSettings(),
+            counters = listOf(CounterItem("water", "Water", "ml", 2000, "min", total = 1000, remaining = 1000)),
+            tasks = listOf(TaskItem("skin", "Skin care", isRecurring = true, completed = false, defaultDurationMin = 10)),
+        )
+        val overlaid = app.dayshift.data.PendingOutboxLogic.applyToSnapshot(stale, roundTripped)
+        assertTrue(overlaid.tasks.first().completed)
+        assertEquals(10, overlaid.tasks.first().durationMin)
+        assertEquals(1500, overlaid.counters.first().total)
+        assertEquals(500, overlaid.counters.first().remaining)
+
+        // Actions for another day don't leak into a different day's snapshot
+        val otherDay = stale.copy(logicalDate = "2026-12-25")
+        val overlaidOther = app.dayshift.data.PendingOutboxLogic.applyToSnapshot(otherDay, roundTripped)
+        assertFalse(overlaidOther.tasks.first().completed)
+        assertEquals(1000, overlaidOther.counters.first().total)
     }
 
     @Test

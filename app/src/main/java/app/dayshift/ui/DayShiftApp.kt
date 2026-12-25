@@ -480,6 +480,44 @@ private fun TodayScreen(
                 }
             }
 
+            if (vm.pendingSyncCount > 0) {
+                item(key = "pending_sync_banner") {
+                    Surface(
+                        color = DSColors.Amber.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, DSColors.Amber.copy(alpha = 0.45f)),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "⏳ ${vm.pendingSyncCount} change${if (vm.pendingSyncCount == 1) "" else "s"} saved locally · waiting to sync",
+                                color = DSColors.Amber,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Surface(
+                                color = DSColors.Amber,
+                                shape = RoundedCornerShape(7.dp),
+                                modifier = Modifier.clickable { vm.syncPendingNow() },
+                            ) {
+                                Text(
+                                    "Sync now",
+                                    color = DSColors.Bg,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             item {
                 UpdateBanner(
                     state = vm.updateState,
