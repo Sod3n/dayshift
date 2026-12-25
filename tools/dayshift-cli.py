@@ -130,8 +130,7 @@ def main() -> None:
     p_add.add_argument("--min-gap", type=int, default=0, help="Recurring: days that must pass since last done")
     p_add.add_argument("--max-week", type=int, default=0, help="Recurring: at most this many times in 7 days")
     p_add.add_argument("--time-category", default="",
-                       choices=["", "work", "development", "physical", "maintenance", "personal", "leisure"],
-                       help="Activity time category for task durations")
+                       help="Activity time category key for task durations")
     p_add.add_argument("--importance", choices=["core", "standard", "optional"], default="standard")
     p_add.add_argument("--eval-mode", choices=["cadence", "weekly_volume", "flexible"], default="cadence")
     p_add.add_argument("--weekly-target-min", type=int, default=0, help="Weekly minutes target for weekly_volume mode")
@@ -153,8 +152,7 @@ def main() -> None:
     p_edit.add_argument("--min-gap", type=int, help="Recurring: days that must pass since last done (0 = off)")
     p_edit.add_argument("--max-week", type=int, help="Recurring: at most this many times in 7 days (0 = off)")
     p_edit.add_argument("--time-category",
-                        choices=["", "work", "development", "physical", "maintenance", "personal", "leisure"],
-                        help="Activity time category for task durations (empty clears)")
+                        help="Activity time category key for task durations (empty clears)")
     p_edit.add_argument("--importance", choices=["core", "standard", "optional"])
     p_edit.add_argument("--eval-mode", choices=["cadence", "weekly_volume", "flexible"])
     p_edit.add_argument("--weekly-target-min", type=int, help="Weekly minutes target for weekly_volume mode")
@@ -195,8 +193,7 @@ def main() -> None:
     p_add_c.add_argument("--quick", help="Comma-separated quick-add amounts, e.g. 100,250,500")
     p_add_c.add_argument("--unpinned", action="store_true")
     p_add_c.add_argument("--time-category", default="",
-                         choices=["", "work", "development", "physical", "maintenance", "personal", "leisure"],
-                         help="Link minute counter entries to an activity time category")
+                         help="Link minute counter entries to an activity time category key")
     p_add_c.add_argument("--importance", choices=["core", "standard", "optional"], default="standard")
     p_add_c.add_argument("--eval-mode", choices=["weekly_budget", "daily_strict", "flexible"])
     p_add_c.add_argument("--weekly-target", type=int, default=0)
@@ -210,8 +207,7 @@ def main() -> None:
     p_edit_c.add_argument("--quick")
     p_edit_c.add_argument("--pinned", choices=["true", "false"])
     p_edit_c.add_argument("--time-category",
-                          choices=["", "work", "development", "physical", "maintenance", "personal", "leisure"],
-                          help="Link minute counter entries to an activity time category (empty clears)")
+                          help="Link minute counter entries to an activity time category key (empty clears)")
     p_edit_c.add_argument("--importance", choices=["core", "standard", "optional"])
     p_edit_c.add_argument("--eval-mode", choices=["weekly_budget", "daily_strict", "flexible"])
     p_edit_c.add_argument("--weekly-target", type=int)
@@ -236,8 +232,7 @@ def main() -> None:
     p_add_l = sub.add_parser("add-log", help="Add a quick log / note")
     p_add_l.add_argument("text")
     p_add_l.add_argument("--tag", default="")
-    p_add_l.add_argument("--category", default="",
-                         choices=["", "work", "development", "physical", "maintenance", "personal", "leisure"])
+    p_add_l.add_argument("--category", default="")
     p_add_l.add_argument("--min", dest="duration_min", type=int, default=0, help="Optional duration in minutes")
     p_add_l.add_argument("--date", help="Logical date YYYY-MM-DD")
 
@@ -245,8 +240,7 @@ def main() -> None:
     p_edit_l.add_argument("id")
     p_edit_l.add_argument("--text")
     p_edit_l.add_argument("--tag")
-    p_edit_l.add_argument("--category",
-                          choices=["", "work", "development", "physical", "maintenance", "personal", "leisure"])
+    p_edit_l.add_argument("--category")
     p_edit_l.add_argument("--min", dest="duration_min", type=int)
     p_edit_l.add_argument("--date")
 
@@ -265,7 +259,7 @@ def main() -> None:
     p_time.add_argument("--days", type=int, help="Fetch last N days instead of a single day")
 
     p_add_t = sub.add_parser("add-time", help="Log minutes to an activity time category")
-    p_add_t.add_argument("category", choices=["work", "development", "physical", "maintenance", "personal", "leisure"])
+    p_add_t.add_argument("category")
     p_add_t.add_argument("duration_min", type=int)
     p_add_t.add_argument("note", nargs="?", default="")
     p_add_t.add_argument("--date", help="Logical date YYYY-MM-DD")
@@ -274,7 +268,7 @@ def main() -> None:
     p_del_t.add_argument("id")
 
     p_tstart = sub.add_parser("timer-start", help="Start (or switch) live activity timer")
-    p_tstart.add_argument("category", choices=["work", "development", "physical", "maintenance", "personal", "leisure"])
+    p_tstart.add_argument("category")
     p_tstart.add_argument("note", nargs="?", default="")
 
     p_tstop = sub.add_parser("timer-stop", help="Stop live activity timer and log elapsed minutes")
@@ -286,6 +280,27 @@ def main() -> None:
 
     p_sc = sub.add_parser("scorecard", help="Rolling 7-day importance & evaluation scorecard")
     p_sc.add_argument("--date", help="Logical date YYYY-MM-DD")
+
+    sub.add_parser("categories", help="List activity time categories")
+    p_add_cat = sub.add_parser("add-category", help="Create an activity category")
+    p_add_cat.add_argument("name")
+    p_add_cat.add_argument("--key", default="")
+    p_add_cat.add_argument("--short", dest="short_label", default="")
+    p_add_cat.add_argument("--desc", dest="description", default="")
+    p_add_cat.add_argument("--color", dest="color_hex", default="#818CF8")
+    p_add_cat.add_argument("--bucket", choices=["productive", "personal", "leisure"], default="productive")
+
+    p_edit_cat = sub.add_parser("edit-category", help="Edit an activity category")
+    p_edit_cat.add_argument("key")
+    p_edit_cat.add_argument("--name")
+    p_edit_cat.add_argument("--short", dest="short_label")
+    p_edit_cat.add_argument("--desc", dest="description")
+    p_edit_cat.add_argument("--color", dest="color_hex")
+    p_edit_cat.add_argument("--bucket", choices=["productive", "personal", "leisure"])
+    p_edit_cat.add_argument("--order", dest="sort_order", type=int)
+
+    p_del_cat = sub.add_parser("del-category", help="Delete an activity category")
+    p_del_cat.add_argument("key")
 
     args = p.parse_args()
     if args.cmd == "today":
@@ -485,6 +500,35 @@ def main() -> None:
         res = api_call("GET", "/api/time/stats", query={"days": args.days})
     elif args.cmd == "scorecard":
         res = api_call("GET", "/api/scorecard", query={"date": args.date})
+    elif args.cmd == "categories":
+        res = api_call("GET", "/api/categories")
+    elif args.cmd == "add-category":
+        body = {
+            "name": args.name,
+            "key": args.key,
+            "short_label": args.short_label,
+            "description": args.description,
+            "color_hex": args.color_hex,
+            "bucket": args.bucket,
+        }
+        res = api_call("POST", "/api/categories", body)
+    elif args.cmd == "edit-category":
+        patch = {}
+        if args.name is not None:
+            patch["name"] = args.name
+        if args.short_label is not None:
+            patch["short_label"] = args.short_label
+        if args.description is not None:
+            patch["description"] = args.description
+        if args.color_hex is not None:
+            patch["color_hex"] = args.color_hex
+        if args.bucket is not None:
+            patch["bucket"] = args.bucket
+        if args.sort_order is not None:
+            patch["sort_order"] = args.sort_order
+        res = api_call("PATCH", f"/api/categories/{args.key}", patch)
+    elif args.cmd == "del-category":
+        res = api_call("DELETE", f"/api/categories/{args.key}")
     else:
         sys.exit(2)
 

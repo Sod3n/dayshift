@@ -43,21 +43,71 @@ MAX_LOG_TEXT_LEN = 2000
 MAX_LOG_TAG_LEN = 40
 MAX_TIME_NOTE_LEN = 200
 RECENT_DAYS = 28
-API_VERSION = 13
-# Activity time categories: first 4 count as "productive"; personal is separate (not productive);
-# leisure is tracked separately.
-TIME_CATEGORIES = ("work", "development", "physical", "maintenance", "personal", "leisure")
-PRODUCTIVE_TIME_CATEGORIES = ("work", "development", "physical", "maintenance")
-TIME_CATEGORY_ALIASES = {
-    "work": "work",
+API_VERSION = 14
+VALID_CATEGORY_BUCKETS = ("productive", "personal", "leisure")
+COLOR_HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+CATEGORY_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+# Default seeded activity categories (editable in-app via /api/categories).
+DEFAULT_TIME_CATEGORIES: tuple[dict[str, Any], ...] = (
+    {
+        "key": "work",
+        "name": "Work",
+        "short_label": "Work",
+        "description": "Paid programming, reviewing results",
+        "color_hex": "#818CF8",
+        "bucket": "productive",
+        "sort_order": 0,
+    },
+    {
+        "key": "development",
+        "name": "Development",
+        "short_label": "Dev",
+        "description": "Illustration, MEXT, voice, makeup practice",
+        "color_hex": "#34D399",
+        "bucket": "productive",
+        "sort_order": 10,
+    },
+    {
+        "key": "physical",
+        "name": "Physical progress",
+        "short_label": "Physical",
+        "description": "Exercise, stretching, IPL",
+        "color_hex": "#38BDF8",
+        "bucket": "productive",
+        "sort_order": 20,
+    },
+    {
+        "key": "maintenance",
+        "name": "Maintenance",
+        "short_label": "Maint",
+        "description": "Cleaning, hygiene, household responsibilities",
+        "color_hex": "#2DD4BF",
+        "bucket": "productive",
+        "sort_order": 30,
+    },
+    {
+        "key": "personal",
+        "name": "Personal interests",
+        "short_label": "Personal",
+        "description": "Recreational programming, unrelated research",
+        "color_hex": "#FBBF24",
+        "bucket": "personal",
+        "sort_order": 40,
+    },
+    {
+        "key": "leisure",
+        "name": "Leisure",
+        "short_label": "Leisure",
+        "description": "Games, manhwa, entertainment",
+        "color_hex": "#F472B6",
+        "bucket": "leisure",
+        "sort_order": 50,
+    },
+)
+LEGACY_CATEGORY_ALIASES = {
     "dev": "development",
-    "development": "development",
-    "physical": "physical",
     "phys": "physical",
     "maint": "maintenance",
-    "maintenance": "maintenance",
-    "personal": "personal",
-    "leisure": "leisure",
 }
 VALID_IMPORTANCE = ("core", "standard", "optional")
 IMPORTANCE_WEIGHT = {"core": 3, "standard": 2, "optional": 1}
@@ -324,10 +374,22 @@ class DayShiftStore:
             CREATE INDEX IF NOT EXISTS idx_day_logs_date
                 ON day_logs(logical_date, logged_at);
 
+            CREATE TABLE IF NOT EXISTS time_categories (
+                key TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                short_label TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                color_hex TEXT NOT NULL DEFAULT '#818CF8',
+                bucket TEXT NOT NULL DEFAULT 'productive' CHECK(bucket IN ('productive','personal','leisure')),
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS time_entries (
                 id TEXT PRIMARY KEY,
                 logical_date TEXT NOT NULL,
-                category TEXT NOT NULL CHECK(category IN ('work','development','physical','maintenance','personal','leisure')),
+                category TEXT NOT NULL,
                 duration_min INTEGER NOT NULL CHECK(duration_min > 0 AND duration_min <= 1440),
                 note TEXT NOT NULL DEFAULT '',
                 logged_at TEXT NOT NULL
@@ -337,6 +399,56 @@ class DayShiftStore:
                 ON time_entries(logical_date, logged_at);
             """
         )
+
+        # v1.8: seed editable time_categories once and drop legacy hardcoded CHECK on time_entries
+        seeded = self._conn.execute(
+            "SELECT value FROM settings WHERE key = 'categories_seeded'"
+        ).fetchone()
+        if not seeded:
+            now_seed = utc_now_iso(self._now())
+            for cat in DEFAULT_TIME_CATEGORIES:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO time_categories
+                        (key, name, short_label, description, color_hex, bucket, sort_order, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cat["key"],
+                        cat["name"],
+                        cat["short_label"],
+                        cat["description"],
+                        cat["color_hex"],
+                        cat["bucket"],
+                        cat["sort_order"],
+                        now_seed,
+                        now_seed,
+                    ),
+                )
+            self._conn.execute("INSERT INTO settings (key, value) VALUES ('categories_seeded', '1')")
+
+        te_sql_row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'time_entries'"
+        ).fetchone()
+        if te_sql_row and "CHECK(category IN" in (te_sql_row["sql"] or ""):
+            self._conn.executescript(
+                """
+                CREATE TABLE time_entries_v14 (
+                    id TEXT PRIMARY KEY,
+                    logical_date TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    duration_min INTEGER NOT NULL CHECK(duration_min > 0 AND duration_min <= 1440),
+                    note TEXT NOT NULL DEFAULT '',
+                    logged_at TEXT NOT NULL
+                );
+                INSERT INTO time_entries_v14 (id, logical_date, category, duration_min, note, logged_at)
+                SELECT id, logical_date, category, duration_min, note, logged_at FROM time_entries;
+                DROP TABLE time_entries;
+                ALTER TABLE time_entries_v14 RENAME TO time_entries;
+                CREATE INDEX IF NOT EXISTS idx_time_entries_date
+                    ON time_entries(logical_date, logged_at);
+                """
+            )
 
         # Forward-migrate v1.0.0 tasks columns if upgrading an existing database
         cols = self._table_columns("tasks")
@@ -1465,18 +1577,181 @@ class DayShiftStore:
             self._conn.commit()
             return cur.rowcount > 0
 
-    # Activity Time Tracking & Live Timer
+    # Editable Activity Categories
     @staticmethod
-    def _normalize_time_category(raw: Any, allow_empty: bool = False) -> str:
+    def _serialize_category(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "key": row["key"],
+            "name": row["name"],
+            "short_label": row["short_label"] or row["name"],
+            "description": row["description"],
+            "color_hex": row["color_hex"],
+            "bucket": row["bucket"],
+            "is_productive": row["bucket"] == "productive",
+            "sort_order": int(row["sort_order"]),
+        }
+
+    def get_categories(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM time_categories ORDER BY sort_order ASC, created_at ASC"
+            ).fetchall()
+        return [self._serialize_category(r) for r in rows]
+
+    def _category_lookup(self) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+        cats = self.get_categories()
+        return cats, {c["key"]: c for c in cats}
+
+    def _resolve_category_key(self, raw: Any, valid_keys: set[str] | None = None) -> str | None:
         val = str(raw or "").strip().lower()
+        if not val:
+            return None
+        if valid_keys is None:
+            valid_keys = {c["key"] for c in self.get_categories()}
+        if val in valid_keys:
+            return val
+        alias = LEGACY_CATEGORY_ALIASES.get(val)
+        if alias and alias in valid_keys:
+            return alias
+        return None
+
+    def _normalize_time_category(self, raw: Any, allow_empty: bool = False) -> str:
+        val = str(raw or "").strip().lower()
+        cats = self.get_categories()
+        valid_keys = {c["key"] for c in cats}
         if not val:
             if allow_empty:
                 return ""
-            raise ValueError(f"category must be one of {TIME_CATEGORIES}")
-        mapped = TIME_CATEGORY_ALIASES.get(val)
+            raise ValueError(f"category must be one of {sorted(valid_keys)}")
+        mapped = self._resolve_category_key(val, valid_keys)
         if mapped is None:
-            raise ValueError(f"category must be one of {TIME_CATEGORIES}")
+            raise ValueError(f"category must be one of {sorted(valid_keys)}")
         return mapped
+
+    @staticmethod
+    def _slugify_category_key(name: str) -> str:
+        slug = re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")[:28]
+        return slug or f"cat_{uuid.uuid4().hex[:6]}"
+
+    def create_category(self, payload: dict[str, Any]) -> dict[str, Any]:
+        name = str(payload.get("name", "")).strip()
+        if not name:
+            raise ValueError("name is required")
+        if len(name) > 40:
+            raise ValueError("name must be at most 40 characters")
+        short_label = str(payload.get("short_label", "") or "").strip()[:16] or name[:12]
+        description = str(payload.get("description", "") or "").strip()[:160]
+        color_hex = str(payload.get("color_hex", "#818CF8") or "#818CF8").strip().upper()
+        if not COLOR_HEX_RE.match(color_hex):
+            raise ValueError("color_hex must be #RRGGBB")
+        bucket = str(payload.get("bucket", "productive") or "productive").strip().lower()
+        if bucket not in VALID_CATEGORY_BUCKETS:
+            raise ValueError(f"bucket must be one of {VALID_CATEGORY_BUCKETS}")
+        raw_key = str(payload.get("key", "") or "").strip().lower()
+        with self._lock:
+            existing_keys = {
+                r["key"] for r in self._conn.execute("SELECT key FROM time_categories").fetchall()
+            }
+            if raw_key:
+                if not CATEGORY_KEY_RE.match(raw_key):
+                    raise ValueError("key must match [a-z0-9][a-z0-9_-]{0,31}")
+                if raw_key in existing_keys:
+                    raise ValueError(f"category '{raw_key}' already exists")
+                key = raw_key
+            else:
+                base = self._slugify_category_key(name)
+                key = base
+                idx = 2
+                while key in existing_keys:
+                    key = f"{base[:26]}_{idx}"
+                    idx += 1
+            if "sort_order" in payload:
+                sort_order = self._int_field(payload, "sort_order", 0, -10000, 10000)
+            else:
+                max_row = self._conn.execute(
+                    "SELECT COALESCE(MAX(sort_order), -10) FROM time_categories"
+                ).fetchone()
+                sort_order = int(max_row[0]) + 10
+            now_iso = utc_now_iso(self._now())
+            self._conn.execute(
+                """
+                INSERT INTO time_categories
+                    (key, name, short_label, description, color_hex, bucket, sort_order, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (key, name, short_label, description, color_hex, bucket, sort_order, now_iso, now_iso),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM time_categories WHERE key = ?", (key,)).fetchone()
+        return self._serialize_category(row)
+
+    def update_category(self, key: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        cat_key = str(key or "").strip().lower()
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT * FROM time_categories WHERE key = ?", (cat_key,)
+            ).fetchone()
+            if existing is None:
+                return None
+            name = existing["name"]
+            if "name" in payload:
+                name = str(payload["name"] or "").strip()
+                if not name:
+                    raise ValueError("name is required")
+                if len(name) > 40:
+                    raise ValueError("name must be at most 40 characters")
+            short_label = existing["short_label"]
+            if "short_label" in payload:
+                short_label = str(payload["short_label"] or "").strip()[:16] or name[:12]
+            description = existing["description"]
+            if "description" in payload:
+                description = str(payload["description"] or "").strip()[:160]
+            color_hex = existing["color_hex"]
+            if "color_hex" in payload:
+                color_hex = str(payload["color_hex"] or "").strip().upper()
+                if not COLOR_HEX_RE.match(color_hex):
+                    raise ValueError("color_hex must be #RRGGBB")
+            bucket = existing["bucket"]
+            if "bucket" in payload:
+                bucket = str(payload["bucket"] or "").strip().lower()
+                if bucket not in VALID_CATEGORY_BUCKETS:
+                    raise ValueError(f"bucket must be one of {VALID_CATEGORY_BUCKETS}")
+            sort_order = self._int_field(payload, "sort_order", int(existing["sort_order"]), -10000, 10000)
+            now_iso = utc_now_iso(self._now())
+            self._conn.execute(
+                """
+                UPDATE time_categories
+                SET name = ?, short_label = ?, description = ?, color_hex = ?, bucket = ?, sort_order = ?, updated_at = ?
+                WHERE key = ?
+                """,
+                (name, short_label, description, color_hex, bucket, sort_order, now_iso, cat_key),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM time_categories WHERE key = ?", (cat_key,)).fetchone()
+        return self._serialize_category(row)
+
+    def delete_category(self, key: str) -> bool:
+        cat_key = str(key or "").strip().lower()
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT key FROM time_categories WHERE key = ?", (cat_key,)
+            ).fetchone()
+            if existing is None:
+                return False
+            count = self._conn.execute("SELECT COUNT(*) FROM time_categories").fetchone()[0]
+            if count <= 1:
+                raise ValueError("cannot delete the last remaining category")
+            self._conn.execute("DELETE FROM time_categories WHERE key = ?", (cat_key,))
+            self._conn.execute("UPDATE tasks SET time_category = '' WHERE time_category = ?", (cat_key,))
+            self._conn.execute("UPDATE counters SET time_category = '' WHERE time_category = ?", (cat_key,))
+            self._conn.execute("UPDATE day_logs SET category = '' WHERE category = ?", (cat_key,))
+            running = self.get_active_timer()
+            if running and running["category"] == cat_key:
+                self._set_active_timer(None)
+            self._conn.commit()
+            return True
+
+    # Activity Time Tracking & Live Timer
 
     @staticmethod
     def _serialize_time_entry(row: sqlite3.Row) -> dict[str, Any]:
@@ -1498,7 +1773,7 @@ class DayShiftStore:
             return None
         try:
             data = json.loads(row["value"])
-            cat = TIME_CATEGORY_ALIASES.get(str(data.get("category", "")).lower())
+            cat = self._resolve_category_key(data.get("category", ""))
             started_at = str(data.get("started_at", ""))
             if not cat or not started_at:
                 return None
@@ -1693,44 +1968,57 @@ class DayShiftStore:
                 (start_str, end_str),
             ).fetchall()
 
+        cats, cat_map = self._category_lookup()
+        cat_keys = [c["key"] for c in cats]
+        valid_keys = set(cat_keys)
+        productive_keys = [c["key"] for c in cats if c["bucket"] == "productive"]
+        personal_keys = [c["key"] for c in cats if c["bucket"] == "personal"]
+        leisure_keys = [c["key"] for c in cats if c["bucket"] == "leisure"]
+
         per_day_cats: dict[str, dict[str, int]] = {}
         per_day_items: dict[str, list[dict[str, Any]]] = {}
 
         def add_chunk(d: str, raw_cat: str, mins: int, item: dict[str, Any] | None = None) -> None:
-            cat = TIME_CATEGORY_ALIASES.get(str(raw_cat or "").strip().lower())
+            cat = self._resolve_category_key(raw_cat, valid_keys)
             if not cat or mins <= 0:
                 return
-            cats = per_day_cats.setdefault(d, {c: 0 for c in TIME_CATEGORIES})
-            cats[cat] += mins
+            cats_dict = per_day_cats.setdefault(d, {c: 0 for c in cat_keys})
+            cats_dict[cat] = cats_dict.get(cat, 0) + mins
             if include_items and item is not None:
                 per_day_items.setdefault(d, []).append(item)
 
         for r in entry_rows:
             mins = int(r["duration_min"])
+            cat = self._resolve_category_key(r["category"], valid_keys)
+            if not cat:
+                continue
             add_chunk(
                 r["logical_date"],
-                r["category"],
+                cat,
                 mins,
                 {
                     "id": r["id"],
                     "source": "entry",
-                    "category": r["category"],
+                    "category": cat,
                     "duration_min": mins,
-                    "label": r["note"] or r["category"].capitalize(),
+                    "label": r["note"] or cat_map[cat]["name"],
                     "logged_at": r["logged_at"],
                 },
             )
 
         for r in counter_rows:
             mins = int(r["amount"])
+            cat = self._resolve_category_key(r["category"], valid_keys)
+            if not cat:
+                continue
             add_chunk(
                 r["logical_date"],
-                r["category"],
+                cat,
                 mins,
                 {
                     "id": r["id"],
                     "source": "counter",
-                    "category": r["category"],
+                    "category": cat,
                     "duration_min": mins,
                     "label": f"{r['name']} ({r['label']})" if r["label"] else r["name"],
                     "logged_at": r["logged_at"],
@@ -1739,14 +2027,17 @@ class DayShiftStore:
 
         for r in [*rec_task_rows, *oneoff_task_rows]:
             mins = int(r["duration_min"])
+            cat = self._resolve_category_key(r["category"], valid_keys)
+            if not cat:
+                continue
             add_chunk(
                 r["logical_date"],
-                r["category"],
+                cat,
                 mins,
                 {
                     "id": r["task_id"],
                     "source": "task",
-                    "category": r["category"],
+                    "category": cat,
                     "duration_min": mins,
                     "label": r["title"],
                     "logged_at": r["completed_at"] or "",
@@ -1754,8 +2045,8 @@ class DayShiftStore:
             )
 
         for r in log_rows:
-            cat = TIME_CATEGORY_ALIASES.get(str(r["category"] or "").strip().lower()) or TIME_CATEGORY_ALIASES.get(
-                str(r["tag"] or "").strip().lower()
+            cat = self._resolve_category_key(r["category"], valid_keys) or self._resolve_category_key(
+                r["tag"], valid_keys
             )
             if not cat:
                 continue
@@ -1779,10 +2070,10 @@ class DayShiftStore:
         end_d = date.fromisoformat(end_str)
         while cur <= end_d:
             ds = cur.isoformat()
-            by_cat = per_day_cats.get(ds, {c: 0 for c in TIME_CATEGORIES})
-            productive = sum(by_cat[c] for c in PRODUCTIVE_TIME_CATEGORIES)
-            personal = by_cat["personal"]
-            leisure = by_cat["leisure"]
+            by_cat = per_day_cats.get(ds, {c: 0 for c in cat_keys})
+            productive = sum(by_cat.get(c, 0) for c in productive_keys)
+            personal = sum(by_cat.get(c, 0) for c in personal_keys)
+            leisure = sum(by_cat.get(c, 0) for c in leisure_keys)
             logged = productive + personal + leisure
             entry: dict[str, Any] = {
                 "logical_date": ds,
@@ -1804,10 +2095,12 @@ class DayShiftStore:
         start_day = info.logical_date - timedelta(days=days - 1)
         start_str = start_day.isoformat()
         end_str = info.logical_date_str
+        cats = self.get_categories()
+        cat_keys = [c["key"] for c in cats]
         by_day = self._compute_time_breakdown_range(start_str, end_str, include_items=False)
         day_list = [by_day[(start_day + timedelta(days=i)).isoformat()] for i in range(days)]
         total_by_cat = {
-            c: sum(d["by_category"][c] for d in day_list) for c in TIME_CATEGORIES
+            c: sum(d["by_category"].get(c, 0) for d in day_list) for c in cat_keys
         }
         total_productive = sum(d["productive_min"] for d in day_list)
         total_personal = sum(d["personal_min"] for d in day_list)
@@ -1816,6 +2109,7 @@ class DayShiftStore:
             "current_logical_date": end_str,
             "days_count": days,
             "active_timer": self.get_active_timer(),
+            "categories": cats,
             "totals": {
                 "by_category": total_by_cat,
                 "productive_min": total_productive,
@@ -1828,7 +2122,9 @@ class DayShiftStore:
 
     def _compute_weekly_category_targets(self) -> dict[str, int]:
         """Derives weekly minute targets per category directly from active non-flexible tasks & minute counters."""
-        targets = {c: 0 for c in TIME_CATEGORIES}
+        cats = self.get_categories()
+        valid_keys = {c["key"] for c in cats}
+        targets = {c["key"]: 0 for c in cats}
         with self._lock:
             c_rows = self._conn.execute(
                 "SELECT time_category, unit, direction, target, weekly_target, eval_mode "
@@ -1841,7 +2137,7 @@ class DayShiftStore:
             ).fetchall()
 
         for r in c_rows:
-            cat = TIME_CATEGORY_ALIASES.get(str(r["time_category"] or "").strip().lower())
+            cat = self._resolve_category_key(r["time_category"], valid_keys)
             if not cat or r["eval_mode"] == "flexible":
                 continue
             if r["direction"] != "min" or str(r["unit"] or "").strip().lower() != "min":
@@ -1851,7 +2147,7 @@ class DayShiftStore:
             targets[cat] += wt if wt > 0 else daily * 7
 
         for r in t_rows:
-            cat = TIME_CATEGORY_ALIASES.get(str(r["time_category"] or "").strip().lower())
+            cat = self._resolve_category_key(r["time_category"], valid_keys)
             if not cat or r["eval_mode"] == "flexible":
                 continue
             if r["eval_mode"] == "weekly_volume":
@@ -1945,9 +2241,12 @@ class DayShiftStore:
         week_start_str = (target_date - timedelta(days=6)).isoformat()
         week_range = self._compute_time_breakdown_range(week_start_str, target_str, include_items=True)
         time_summary = week_range[target_str]
-        week_by_cat = {c: sum(d["by_category"][c] for d in week_range.values()) for c in TIME_CATEGORIES}
+        categories = self.get_categories()
+        cat_keys = [c["key"] for c in categories]
+        productive_keys = [c["key"] for c in categories if c["bucket"] == "productive"]
+        week_by_cat = {c: sum(d["by_category"].get(c, 0) for d in week_range.values()) for c in cat_keys}
         week_targets = self._compute_weekly_category_targets()
-        week_prod_target = sum(week_targets[c] for c in PRODUCTIVE_TIME_CATEGORIES)
+        week_prod_target = sum(week_targets.get(c, 0) for c in productive_keys)
         week_prod = sum(d["productive_min"] for d in week_range.values())
         week_pers = sum(d["personal_min"] for d in week_range.values())
         week_leis = sum(d["leisure_min"] for d in week_range.values())
@@ -1969,6 +2268,7 @@ class DayShiftStore:
             "next_reset_at": info.next_reset_at.isoformat(),
             "server_time": utc_now_iso(self._now()),
             "settings": settings,
+            "categories": categories,
             "counters": counters,
             "tasks": tasks_out,
             "logs": logs,
@@ -2871,6 +3171,33 @@ def make_handler(store: DayShiftStore, api_token: str | None) -> type[BaseHTTPRe
                                 self._send_json(HTTPStatus.OK, {"deleted": log_id})
                             else:
                                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "log not found"})
+                            return
+
+                if method == "GET" and path == "/api/categories":
+                    self._send_json(HTTPStatus.OK, {"categories": store.get_categories()})
+                    return
+
+                if method == "POST" and path == "/api/categories":
+                    data = self._read_json()
+                    self._send_json(HTTPStatus.CREATED, store.create_category(data))
+                    return
+
+                if path.startswith("/api/categories/"):
+                    cat_key = path[len("/api/categories/") :]
+                    if "/" not in cat_key and cat_key:
+                        if method == "PATCH":
+                            data = self._read_json()
+                            updated = store.update_category(cat_key, data)
+                            if updated is None:
+                                self._send_json(HTTPStatus.NOT_FOUND, {"error": "category not found"})
+                            else:
+                                self._send_json(HTTPStatus.OK, updated)
+                            return
+                        if method == "DELETE":
+                            if store.delete_category(cat_key):
+                                self._send_json(HTTPStatus.OK, {"deleted": cat_key})
+                            else:
+                                self._send_json(HTTPStatus.NOT_FOUND, {"error": "category not found"})
                             return
 
                 if method == "GET" and path == "/api/time/stats":

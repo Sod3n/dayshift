@@ -78,7 +78,7 @@ class DayShiftApiTests(unittest.TestCase):
         status, body = self._req("GET", "/health", auth=False)
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
-        self.assertEqual(body["api_version"], 13)
+        self.assertEqual(body["api_version"], 14)
 
         status, _ = self._req("GET", "/api/today", auth=False)
         self.assertEqual(status, 401)
@@ -750,6 +750,77 @@ class DayShiftApiTests(unittest.TestCase):
         self.assertTrue(skipped_past["skipped"])
         _, unskipped = self._req("POST", f"/api/tasks/{tid}/skip", {"date": "2026-12-15", "skipped": False})
         self.assertFalse(unskipped["skipped"])
+
+    def test_editable_time_categories(self) -> None:
+        # 6 default categories seeded automatically and included in /api/today & /api/categories
+        code, cats_res = self._req("GET", "/api/categories")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(cats_res["categories"]), 6)
+
+        # Create a custom productive category
+        code, created = self._req(
+            "POST",
+            "/api/categories",
+            {
+                "name": "Art & Sketch",
+                "short_label": "Art",
+                "description": "Figure drawing, perspective studies",
+                "color_hex": "#A855F7",
+                "bucket": "productive",
+            },
+        )
+        self.assertEqual(code, 201)
+        self.assertEqual(created["key"], "art_sketch")
+        self.assertEqual(created["color_hex"], "#A855F7")
+        self.assertTrue(created["is_productive"])
+
+        # Assign a task and log time to the custom category
+        _, task = self._req(
+            "POST",
+            "/api/tasks",
+            {
+                "title": "Gesture drawing",
+                "repeat_rule": "daily",
+                "time_category": "art_sketch",
+                "eval_mode": "weekly_volume",
+                "weekly_target_min": 210,
+                "default_duration_min": 30,
+            },
+        )
+        self._req("POST", f"/api/tasks/{task['id']}/toggle", {"completed": True})
+        code, entry = self._req(
+            "POST",
+            "/api/time",
+            {"category": "art_sketch", "duration_min": 20, "note": "warmup"},
+        )
+        self.assertEqual(code, 201)
+
+        _, today = self._req("GET", "/api/today")
+        self.assertEqual(len(today["categories"]), 7)
+        self.assertEqual(today["time_week_summary"]["by_category"]["art_sketch"], 50)
+        self.assertEqual(today["time_week_summary"]["target_by_category"]["art_sketch"], 210)
+        self.assertEqual(today["time_week_summary"]["productive_min"], 50)
+        self.assertEqual(today["time_week_summary"]["target_min"], 210)
+
+        # Change category bucket to 'personal' and rename/recolor -> moves out of productive automatically
+        code, updated = self._req(
+            "PATCH",
+            "/api/categories/art_sketch",
+            {"name": "Hobby Art", "bucket": "personal", "color_hex": "#F97316"},
+        )
+        self.assertEqual(code, 200)
+        self.assertFalse(updated["is_productive"])
+        _, today2 = self._req("GET", "/api/today")
+        self.assertEqual(today2["time_week_summary"]["productive_min"], 0)
+        self.assertEqual(today2["time_week_summary"]["personal_min"], 50)
+        self.assertEqual(today2["time_week_summary"]["target_min"], 0)
+
+        # Deleting category clears references cleanly
+        code, deleted = self._req("DELETE", "/api/categories/art_sketch")
+        self.assertEqual(code, 200)
+        self.assertEqual(deleted["deleted"], "art_sketch")
+        _, t_after = self._req("GET", f"/api/tasks/{task['id']}")
+        self.assertEqual(t_after["time_category"], "")
 
 
 if __name__ == "__main__":

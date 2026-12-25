@@ -63,13 +63,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.dayshift.data.ActiveTimer
-import app.dayshift.data.ActivityCategory
 import app.dayshift.data.DayShiftJson
 import app.dayshift.data.DayTimeSummary
 import app.dayshift.data.Evaluation
 import app.dayshift.data.ScorecardItem
 import app.dayshift.data.ScorecardResponse
-import app.dayshift.data.TimeBreakdownItem
+import app.dayshift.data.TimeCategory
 import kotlinx.coroutines.delay
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
@@ -78,27 +77,37 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 object TimeColors {
-    val Work = Color(0xFF818CF8)        // Indigo
-    val Development = Color(0xFF34D399) // Emerald
-    val Physical = Color(0xFF38BDF8)    // Sky
-    val Maintenance = Color(0xFF2DD4BF) // Teal
-    val Personal = Color(0xFFFBBF24)    // Amber (separate from productive)
-    val Leisure = Color(0xFFF472B6)     // Pink
-
     val Productive = Color(0xFF34D399)
+    val Personal = Color(0xFFFBBF24)
+    val Leisure = Color(0xFFF472B6)
     val Unlogged = Color(0xFF252C40)
 
-    fun forCategory(cat: ActivityCategory): Color = when (cat) {
-        ActivityCategory.WORK -> Work
-        ActivityCategory.DEVELOPMENT -> Development
-        ActivityCategory.PHYSICAL -> Physical
-        ActivityCategory.MAINTENANCE -> Maintenance
-        ActivityCategory.PERSONAL -> Personal
-        ActivityCategory.LEISURE -> Leisure
+    val Palette: List<String> = listOf(
+        "#818CF8", // Indigo
+        "#34D399", // Emerald
+        "#38BDF8", // Sky
+        "#2DD4BF", // Teal
+        "#FBBF24", // Amber
+        "#F472B6", // Pink
+        "#A78BFA", // Violet
+        "#FB923C", // Orange
+        "#F87171", // Coral
+        "#60A5FA", // Blue
+        "#A3E635", // Lime
+        "#E879F9", // Fuchsia
+    )
+
+    fun parseHex(hex: String?, fallback: Color = DSColors.Muted): Color {
+        val clean = hex?.trim()?.removePrefix("#").orEmpty()
+        if (clean.length != 6) return fallback
+        val rgb = clean.toLongOrNull(16) ?: return fallback
+        return Color((0xFF000000L or rgb).toInt())
     }
 
-    fun forKey(key: String?): Color =
-        ActivityCategory.of(key)?.let { forCategory(it) } ?: DSColors.Muted
+    fun forCategory(cat: TimeCategory): Color = parseHex(cat.colorHex, DSColors.Accent)
+
+    fun forKey(categories: List<TimeCategory>, key: String?): Color =
+        TimeCategory.find(categories, key)?.let { forCategory(it) } ?: DSColors.Muted
 
     fun forEvalStatus(status: String): Color = when (status) {
         "good" -> DSColors.Green
@@ -150,246 +159,6 @@ fun EvaluationBadge(
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
                 )
-            }
-        }
-    }
-}
-
-@Composable
-fun ActivityTimeCard(
-    summary: DayTimeSummary,
-    activeTimer: ActiveTimer?,
-    timezone: String,
-    onQuickAdd: (category: String, minutes: Int) -> Unit,
-    onOpenCustomLog: (defaultCategory: ActivityCategory) -> Unit,
-    onStartTimer: (category: String) -> Unit,
-    onStopTimer: (discard: Boolean) -> Unit,
-    onDeleteEntry: (id: String) -> Unit,
-    onOpenGraphs: () -> Unit,
-) {
-    var selected by remember { mutableStateOf(ActivityCategory.of(activeTimer?.category) ?: ActivityCategory.LEISURE) }
-    var showItems by remember { mutableStateOf(false) }
-
-    val awakeTargetMin = 16 * 60
-    val gapMin = (awakeTargetMin - summary.loggedMin).coerceAtLeast(0)
-
-    Card(
-        colors = CardDefaults.cardColors(containerColor = DSColors.Card),
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, DSColors.Border),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            // Header row
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        "Activity Time",
-                        color = DSColors.Text,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        buildString {
-                            append("Logged ${DayShiftJson.formatDurationOrZero(summary.loggedMin)}")
-                            append(" · Gap ${DayShiftJson.formatDurationOrZero(gapMin)} (16h)")
-                        },
-                        color = DSColors.Muted,
-                        fontSize = 11.sp,
-                    )
-                }
-                Surface(
-                    color = DSColors.Accent.copy(alpha = 0.16f),
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, DSColors.Accent.copy(alpha = 0.4f)),
-                    modifier = Modifier.clickable(onClick = onOpenGraphs),
-                ) {
-                    Text(
-                        "Graphs ›",
-                        color = DSColors.Accent,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                    )
-                }
-            }
-
-            // Compact stacked bar (Productive + Personal + Leisure vs Unlogged gap)
-            StackedDayProgressBar(summary = summary, baselineMin = awakeTargetMin)
-
-            // Compact 3-bucket totals line
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                BucketMicroStat("Prod", summary.productiveMin, TimeColors.Productive)
-                BucketMicroStat("Leisure", summary.leisureMin, TimeColors.Leisure)
-                BucketMicroStat("Personal", summary.personalMin, TimeColors.Personal)
-            }
-
-            // Active live timer banner
-            if (activeTimer != null) {
-                LiveTimerBanner(
-                    timer = activeTimer,
-                    onStop = { onStopTimer(false) },
-                    onDiscard = { onStopTimer(true) },
-                )
-            }
-
-            // 2x3 Category selector pills
-            val rows = ActivityCategory.entries.chunked(3)
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                rows.forEach { rowCats ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        rowCats.forEach { cat ->
-                            val isSelected = selected == cat
-                            val isRunning = activeTimer?.category == cat.key
-                            val color = TimeColors.forCategory(cat)
-                            val mins = summary.minutesFor(cat)
-                            Surface(
-                                color = when {
-                                    isSelected -> color.copy(alpha = 0.2f)
-                                    isRunning -> color.copy(alpha = 0.12f)
-                                    else -> DSColors.CardElevated
-                                },
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (isSelected || isRunning) color else DSColors.Border,
-                                ),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clickable { selected = cat },
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(7.dp)
-                                                .clip(CircleShape)
-                                                .background(color),
-                                        )
-                                        Spacer(Modifier.width(5.dp))
-                                        Text(
-                                            cat.shortLabel,
-                                            color = if (isSelected) DSColors.Text else DSColors.Muted,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    Text(
-                                        if (mins > 0) DayShiftJson.formatDuration(mins) else "0m",
-                                        color = if (mins > 0) DSColors.Text else DSColors.Muted.copy(alpha = 0.65f),
-                                        fontSize = 11.sp,
-                                        fontWeight = if (mins > 0) FontWeight.Bold else FontWeight.Normal,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 1-tap action strip for selected category
-            val selColor = TimeColors.forCategory(selected)
-            val isSelectedRunning = activeTimer?.category == selected.key
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Surface(
-                    color = if (isSelectedRunning) DSColors.Red.copy(alpha = 0.2f) else selColor.copy(alpha = 0.22f),
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, if (isSelectedRunning) DSColors.Red else selColor),
-                    modifier = Modifier.clickable {
-                        if (isSelectedRunning) onStopTimer(false) else onStartTimer(selected.key)
-                    },
-                ) {
-                    Text(
-                        when {
-                            isSelectedRunning -> "■ Stop"
-                            activeTimer != null -> "▶ Switch"
-                            else -> "▶ Start"
-                        },
-                        color = if (isSelectedRunning) DSColors.Red else selColor,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    )
-                }
-
-                listOf(15 to "+15m", 30 to "+30m", 60 to "+1h", 120 to "+2h").forEach { (mins, label) ->
-                    Surface(
-                        color = DSColors.CardElevated,
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, DSColors.Border),
-                        modifier = Modifier.clickable { onQuickAdd(selected.key, mins) },
-                    ) {
-                        Text(
-                            label,
-                            color = DSColors.Text,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                        )
-                    }
-                }
-
-                Surface(
-                    color = DSColors.CardElevated,
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, DSColors.Border),
-                    modifier = Modifier.clickable { onOpenCustomLog(selected) },
-                ) {
-                    Text(
-                        "Custom",
-                        color = DSColors.Muted,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                    )
-                }
-            }
-
-            // Expandable today breakdown list
-            if (summary.items.isNotEmpty()) {
-                Text(
-                    if (showItems) "▾ Hide today's breakdown (${summary.items.size})"
-                    else "▸ Today's breakdown (${summary.items.size})",
-                    color = DSColors.Muted,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier
-                        .clickable { showItems = !showItems }
-                        .padding(top = 2.dp),
-                )
-                if (showItems) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        summary.items.forEach { item ->
-                            TimeItemRow(
-                                item = item,
-                                timezone = timezone,
-                                onDelete = if (item.source == "entry") ({ onDeleteEntry(item.id) }) else null,
-                            )
-                        }
-                    }
-                }
             }
         }
     }
@@ -451,6 +220,7 @@ fun StackedDayProgressBar(summary: DayTimeSummary, baselineMin: Int) {
 @Composable
 fun LiveTimerBanner(
     timer: ActiveTimer,
+    categories: List<TimeCategory>,
     onStop: () -> Unit,
     onDiscard: () -> Unit,
 ) {
@@ -463,8 +233,8 @@ fun LiveTimerBanner(
             delay(15_000L)
         }
     }
-    val cat = ActivityCategory.of(timer.category)
-    val color = TimeColors.forKey(timer.category)
+    val cat = TimeCategory.find(categories, timer.category)
+    val color = cat?.let { TimeColors.forCategory(it) } ?: DSColors.Accent
 
     Surface(
         color = color.copy(alpha = 0.14f),
@@ -486,7 +256,7 @@ fun LiveTimerBanner(
             Spacer(Modifier.width(8.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    "Running: ${cat?.label ?: timer.category}",
+                    "Running: ${cat?.name ?: timer.category}",
                     color = DSColors.Text,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
@@ -527,180 +297,6 @@ fun LiveTimerBanner(
 }
 
 @Composable
-private fun TimeItemRow(
-    item: TimeBreakdownItem,
-    timezone: String,
-    onDelete: (() -> Unit)?,
-) {
-    val color = TimeColors.forKey(item.category)
-    val catLabel = ActivityCategory.of(item.category)?.shortLabel ?: item.category
-    val timeStr = DayShiftJson.formatLocalTime(item.loggedAt, timezone)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 3.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
-            modifier = Modifier
-                .size(7.dp)
-                .clip(CircleShape)
-                .background(color),
-        )
-        Spacer(Modifier.width(7.dp))
-        Text(
-            catLabel,
-            color = color,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.width(58.dp),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            item.label,
-            color = DSColors.Text,
-            fontSize = 12.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        if (item.source != "entry") {
-            Text(
-                item.source,
-                color = DSColors.Muted.copy(alpha = 0.7f),
-                fontSize = 10.sp,
-                modifier = Modifier.padding(end = 6.dp),
-            )
-        } else if (timeStr.isNotBlank()) {
-            Text(
-                timeStr,
-                color = DSColors.Muted,
-                fontSize = 10.sp,
-                modifier = Modifier.padding(end = 6.dp),
-            )
-        }
-        Text(
-            DayShiftJson.formatDuration(item.durationMin),
-            color = DSColors.Amber,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-        )
-        if (onDelete != null) {
-            Text(
-                "×",
-                color = DSColors.Muted,
-                fontSize = 15.sp,
-                modifier = Modifier
-                    .clickable(onClick = onDelete)
-                    .padding(start = 8.dp, end = 2.dp),
-            )
-        }
-    }
-}
-
-@Composable
-fun LogTimeDialog(
-    initialCategory: ActivityCategory,
-    onDismiss: () -> Unit,
-    onSave: (category: String, minutes: Int, note: String) -> Unit,
-) {
-    var category by remember(initialCategory) { mutableStateOf(initialCategory) }
-    var minutesText by remember { mutableStateOf("30") }
-    var note by remember { mutableStateOf("") }
-    val parsedMin = minutesText.trim().toIntOrNull()
-    val valid = parsedMin != null && parsedMin in 1..1440
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = DSColors.Card,
-        title = { Text("Log Activity Time", color = DSColors.Text) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                ActivityCategory.entries.chunked(3).forEach { rowCats ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        rowCats.forEach { cat ->
-                            val active = category == cat
-                            val c = TimeColors.forCategory(cat)
-                            Surface(
-                                color = if (active) c.copy(alpha = 0.22f) else DSColors.CardElevated,
-                                shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(1.dp, if (active) c else DSColors.Border),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clickable { category = cat },
-                            ) {
-                                Text(
-                                    cat.shortLabel,
-                                    color = if (active) c else DSColors.Muted,
-                                    fontSize = 12.sp,
-                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                                    maxLines = 1,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
-                                )
-                            }
-                        }
-                    }
-                }
-                Text(category.examples, color = DSColors.Muted, fontSize = 11.sp)
-                OutlinedTextField(
-                    value = minutesText,
-                    onValueChange = { minutesText = it },
-                    label = { Text("Duration (minutes)") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    listOf(15, 30, 45, 60, 120).forEach { preset ->
-                        val active = parsedMin == preset
-                        Surface(
-                            color = if (active) DSColors.Accent.copy(alpha = 0.2f) else DSColors.CardElevated,
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, if (active) DSColors.Accent else DSColors.Border),
-                            modifier = Modifier.clickable { minutesText = preset.toString() },
-                        ) {
-                            Text(
-                                DayShiftJson.formatDuration(preset),
-                                color = if (active) DSColors.Accent else DSColors.Muted,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                            )
-                        }
-                    }
-                }
-                OutlinedTextField(
-                    value = note,
-                    onValueChange = { note = it },
-                    label = { Text("Note (optional)") },
-                    placeholder = { Text("e.g. Manhwa, MEXT draft, Frog refactor") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { if (valid && parsedMin != null) onSave(category.key, parsedMin, note) },
-                enabled = valid,
-            ) {
-                Text("Save")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel", color = DSColors.Muted) }
-        },
-    )
-}
-
-@Composable
 fun TimeGraphsScreen(
     vm: MainViewModel,
     onClose: () -> Unit,
@@ -720,6 +316,7 @@ fun TimeGraphsScreen(
     }
 
     val stats = vm.timeStats
+    val categories = stats?.categories ?: vm.snapshot?.categories ?: TimeCategory.DEFAULTS
     val days = stats?.days.orEmpty()
     val totals = stats?.totals ?: DayTimeSummary()
     val dayCount = days.size.coerceAtLeast(1)
@@ -925,6 +522,7 @@ fun TimeGraphsScreen(
                 item {
                     LiveTimerBanner(
                         timer = running,
+                        categories = categories,
                         onStop = { vm.stopTimer(discard = false) },
                         onDiscard = { vm.stopTimer(discard = true) },
                     )
@@ -1138,6 +736,7 @@ fun TimeGraphsScreen(
                             ) {
                                 CategoryDonutChart(
                                     totals = totals,
+                                    categories = categories,
                                     modifier = Modifier.size(128.dp),
                                 )
                                 Column(
@@ -1161,12 +760,13 @@ fun TimeGraphsScreen(
 
                             HorizontalDivider(color = DSColors.Border)
                             Text("PRODUCTIVE", color = TimeColors.Productive, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                            val maxCatMin = ActivityCategory.entries.maxOf { totals.minutesFor(it) }.coerceAtLeast(1)
-                            ActivityCategory.entries.filter { it.isProductive }.forEach { cat ->
-                                val mins = totals.minutesFor(cat)
+                            val maxCatMin = categories.maxOfOrNull { totals.minutesFor(it.key) }?.coerceAtLeast(1) ?: 1
+                            categories.filter { it.isProductive }.forEach { cat ->
+                                val mins = totals.minutesFor(cat.key)
                                 val pct = if (totals.loggedMin > 0) (mins * 100f / totals.loggedMin).roundToInt() else 0
                                 HorizontalMetricBar(
-                                    label = cat.label,
+                                    label = cat.name,
+                                    subtitle = cat.description,
                                     minutes = mins,
                                     maxMinutes = maxCatMin,
                                     color = TimeColors.forCategory(cat),
@@ -1174,18 +774,22 @@ fun TimeGraphsScreen(
                                 )
                             }
 
-                            HorizontalDivider(color = DSColors.Border)
-                            Text("NON-PRODUCTIVE", color = DSColors.Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                            ActivityCategory.entries.filter { !it.isProductive }.forEach { cat ->
-                                val mins = totals.minutesFor(cat)
-                                val pct = if (totals.loggedMin > 0) (mins * 100f / totals.loggedMin).roundToInt() else 0
-                                HorizontalMetricBar(
-                                    label = cat.label,
-                                    minutes = mins,
-                                    maxMinutes = maxCatMin,
-                                    color = TimeColors.forCategory(cat),
-                                    suffix = " ($pct%)",
-                                )
+                            val nonProd = categories.filter { !it.isProductive }
+                            if (nonProd.isNotEmpty()) {
+                                HorizontalDivider(color = DSColors.Border)
+                                Text("NON-PRODUCTIVE", color = DSColors.Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                nonProd.forEach { cat ->
+                                    val mins = totals.minutesFor(cat.key)
+                                    val pct = if (totals.loggedMin > 0) (mins * 100f / totals.loggedMin).roundToInt() else 0
+                                    HorizontalMetricBar(
+                                        label = cat.name,
+                                        subtitle = cat.description,
+                                        minutes = mins,
+                                        maxMinutes = maxCatMin,
+                                        color = TimeColors.forCategory(cat),
+                                        suffix = " ($pct%)",
+                                    )
+                                }
                             }
                         }
                     }
@@ -1467,6 +1071,7 @@ private fun ProductiveVsLeisureLineChart(days: List<DayTimeSummary>) {
 @Composable
 private fun CategoryDonutChart(
     totals: DayTimeSummary,
+    categories: List<TimeCategory>,
     modifier: Modifier = Modifier,
 ) {
     val total = totals.loggedMin
@@ -1489,8 +1094,8 @@ private fun CategoryDonutChart(
                 return@Canvas
             }
             var start = -90f
-            ActivityCategory.entries.forEach { cat ->
-                val mins = totals.minutesFor(cat)
+            categories.forEach { cat ->
+                val mins = totals.minutesFor(cat.key)
                 if (mins > 0) {
                     val sweep = (mins.toFloat() / total.toFloat()) * 360f
                     drawArc(
@@ -1525,6 +1130,7 @@ private fun HorizontalMetricBar(
     maxMinutes: Int,
     color: Color,
     suffix: String = "",
+    subtitle: String = "",
 ) {
     val frac = (minutes.toFloat() / maxMinutes.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -1539,12 +1145,22 @@ private fun HorizontalMetricBar(
                     .background(color),
             )
             Spacer(Modifier.width(7.dp))
-            Text(label, color = DSColors.Text, fontSize = 12.sp, modifier = Modifier.weight(1f))
+            Text(label, color = DSColors.Text, fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
             Text(
                 "${DayShiftJson.formatDurationOrZero(minutes)}$suffix",
                 color = if (minutes > 0) DSColors.Text else DSColors.Muted,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
+            )
+        }
+        if (subtitle.isNotBlank()) {
+            Text(
+                subtitle,
+                color = DSColors.Muted,
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = 15.dp),
             )
         }
         Box(

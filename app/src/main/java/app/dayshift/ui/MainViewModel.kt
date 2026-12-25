@@ -585,6 +585,80 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun createCategory(
+        name: String,
+        shortLabel: String,
+        description: String,
+        colorHex: String,
+        bucket: String,
+    ) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    api().createCategory(
+                        name = name.trim(),
+                        shortLabel = shortLabel.trim().ifBlank { name.trim().take(10) },
+                        description = description.trim(),
+                        colorHex = colorHex.trim(),
+                        bucket = bucket,
+                    )
+                }
+            }
+            res.onSuccess {
+                toastMessage = "Category created"
+                refresh(selectedDate)
+            }.onFailure { err ->
+                errorMessage = err.message ?: "Failed to create category"
+            }
+        }
+    }
+
+    fun updateCategory(
+        key: String,
+        name: String,
+        shortLabel: String,
+        description: String,
+        colorHex: String,
+        bucket: String,
+    ) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    api().updateCategory(
+                        key = key,
+                        name = name.trim(),
+                        shortLabel = shortLabel.trim().ifBlank { name.trim().take(10) },
+                        description = description.trim(),
+                        colorHex = colorHex.trim(),
+                        bucket = bucket,
+                    )
+                }
+            }
+            res.onSuccess {
+                toastMessage = "Category saved"
+                refresh(selectedDate)
+            }.onFailure { err ->
+                errorMessage = err.message ?: "Failed to update category"
+            }
+        }
+    }
+
+    fun deleteCategory(key: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { api().deleteCategory(key) }
+            }
+            res.onSuccess {
+                toastMessage = "Category deleted"
+                refresh(selectedDate)
+            }.onFailure { err ->
+                errorMessage = err.message ?: "Failed to delete category"
+            }
+        }
+    }
+
     fun checkForUpdates(silent: Boolean = false) {
         viewModelScope.launch {
             if (!silent) updateState = UpdateState.Checking

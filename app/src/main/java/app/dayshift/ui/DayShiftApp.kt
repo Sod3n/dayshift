@@ -8,10 +8,12 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -62,19 +64,23 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.dayshift.BuildConfig
 import app.dayshift.data.ActiveTimer
-import app.dayshift.data.ActivityCategory
 import app.dayshift.data.CounterEntry
 import app.dayshift.data.CounterItem
 import app.dayshift.data.DayLogEntry
+import app.dayshift.data.DayPart
 import app.dayshift.data.DayShiftJson
 import app.dayshift.data.DaySnapshot
 import app.dayshift.data.DayTimeSummary
+import app.dayshift.data.FocusGroup
+import app.dayshift.data.FocusTier
 import app.dayshift.data.Subtask
-import app.dayshift.data.DayPart
-import app.dayshift.data.TaskGroup
 import app.dayshift.data.TaskDraft
-import app.dayshift.data.groupTasks
+import app.dayshift.data.TaskGroup
 import app.dayshift.data.TaskItem
+import app.dayshift.data.TimeCategory
+import app.dayshift.data.formatCompactCount
+import app.dayshift.data.groupTasks
+import app.dayshift.data.groupTasksByFocus
 import org.json.JSONObject
 import java.time.ZoneId
 import java.util.Locale
@@ -100,10 +106,14 @@ fun DayShiftRoot(
     var showCreateCounter by remember { mutableStateOf(false) }
     var editingCounter by remember { mutableStateOf<CounterItem?>(null) }
     var loggingCounter by remember { mutableStateOf<CounterItem?>(null) }
+    var inspectingCounterId by remember { mutableStateOf<String?>(null) }
     var addingLog by remember { mutableStateOf(false) }
     var addingLogDate by remember { mutableStateOf<String?>(null) }
     var editingLog by remember { mutableStateOf<DayLogEntry?>(null) }
     var showDatePicker by remember { mutableStateOf(false) }
+    var editingCategory by remember { mutableStateOf<TimeCategory?>(null) }
+    var addingCategory by remember { mutableStateOf(false) }
+    val categories = vm.snapshot?.categories ?: TimeCategory.DEFAULTS
 
     LaunchedEffect(initialQuickAction, vm.snapshot) {
         if (initialQuickAction != null && vm.isConfigured) {
@@ -137,7 +147,10 @@ fun DayShiftRoot(
         if (showSettings) {
             SettingsScreen(
                 vm = vm,
+                categories = categories,
                 canClose = vm.isConfigured,
+                onAddCategory = { addingCategory = true },
+                onEditCategory = { editingCategory = it },
                 onClose = { showSettings = false },
             )
         } else if (showGraphs) {
@@ -162,6 +175,7 @@ fun DayShiftRoot(
                 onEditTask = { editingTask = it },
                 onLogDuration = { timingTask = it },
                 onCreateCounter = { showCreateCounter = true },
+                onInspectCounter = { inspectingCounterId = it.id },
                 onEditCounter = { editingCounter = it },
                 onLogCounter = { loggingCounter = it },
                 onAddLog = {
@@ -169,12 +183,14 @@ fun DayShiftRoot(
                     addingLog = true
                 },
                 onEditLog = { editingLog = it },
+                onEditCategory = { editingCategory = it },
             )
         }
 
         if (addingTask) {
             TaskEditorDialog(
                 existing = null,
+                categories = categories,
                 defaultRepeatRule = "none",
                 defaultTimeOfDay = newTaskPart.key,
                 onDismiss = { addingTask = false },
@@ -190,6 +206,7 @@ fun DayShiftRoot(
             val refDate = vm.snapshot?.logicalDate ?: vm.snapshot?.currentLogicalDate
             TaskEditorDialog(
                 existing = task,
+                categories = categories,
                 refDate = refDate,
                 defaultRepeatRule = task.repeatRule,
                 defaultTimeOfDay = task.timeOfDay,
@@ -224,6 +241,7 @@ fun DayShiftRoot(
         if (showCreateCounter) {
             CounterEditorDialog(
                 existing = null,
+                categories = categories,
                 onDismiss = { showCreateCounter = false },
                 onSave = { name, unit, target, direction, quickAdds, pinned, timeCategory, importance, evalMode, weeklyTarget ->
                     vm.createCounter(name, unit, target, direction, quickAdds, pinned, timeCategory, importance, evalMode, weeklyTarget)
@@ -236,6 +254,7 @@ fun DayShiftRoot(
         editingCounter?.let { c ->
             CounterEditorDialog(
                 existing = c,
+                categories = categories,
                 onDismiss = { editingCounter = null },
                 onSave = { name, unit, target, direction, quickAdds, pinned, timeCategory, importance, evalMode, weeklyTarget ->
                     vm.updateCounter(c.id, name, unit, target, direction, quickAdds, pinned, timeCategory, importance, evalMode, weeklyTarget)
@@ -246,6 +265,31 @@ fun DayShiftRoot(
                     editingCounter = null
                 },
             )
+        }
+
+        inspectingCounterId?.let { cid ->
+            val snap = vm.snapshot
+            val counter = snap?.counters?.firstOrNull { it.id == cid }
+            if (counter != null && snap != null) {
+                CounterDetailDialog(
+                    counter = counter,
+                    category = TimeCategory.find(categories, counter.timeCategory),
+                    timezone = snap.settings.timezone,
+                    onQuickAdd = { amount -> vm.addCounterEntry(counter.id, amount) },
+                    onCustomLog = {
+                        inspectingCounterId = null
+                        loggingCounter = counter
+                    },
+                    onEdit = {
+                        inspectingCounterId = null
+                        editingCounter = counter
+                    },
+                    onDeleteEntry = { vm.deleteCounterEntry(it.id) },
+                    onDismiss = { inspectingCounterId = null },
+                )
+            } else {
+                inspectingCounterId = null
+            }
         }
 
         loggingCounter?.let { c ->
@@ -262,6 +306,7 @@ fun DayShiftRoot(
         if (addingLog) {
             QuickLogDialog(
                 existing = null,
+                categories = categories,
                 onDismiss = {
                     addingLog = false
                     addingLogDate = null
@@ -278,6 +323,7 @@ fun DayShiftRoot(
         editingLog?.let { entry ->
             QuickLogDialog(
                 existing = entry,
+                categories = categories,
                 onDismiss = { editingLog = null },
                 onSave = { text, tag, category, durationMin ->
                     vm.updateLog(entry.id, text, tag, category, durationMin)
@@ -286,6 +332,35 @@ fun DayShiftRoot(
                 onDelete = {
                     vm.deleteLog(entry.id)
                     editingLog = null
+                },
+            )
+        }
+
+        if (addingCategory) {
+            CategoryEditorDialog(
+                existing = null,
+                canDelete = false,
+                onDismiss = { addingCategory = false },
+                onSave = { name, shortLabel, description, colorHex, bucket ->
+                    vm.createCategory(name, shortLabel, description, colorHex, bucket)
+                    addingCategory = false
+                },
+                onDelete = null,
+            )
+        }
+
+        editingCategory?.let { cat ->
+            CategoryEditorDialog(
+                existing = cat,
+                canDelete = categories.size > 1,
+                onDismiss = { editingCategory = null },
+                onSave = { name, shortLabel, description, colorHex, bucket ->
+                    vm.updateCategory(cat.key, name, shortLabel, description, colorHex, bucket)
+                    editingCategory = null
+                },
+                onDelete = {
+                    vm.deleteCategory(cat.key)
+                    editingCategory = null
                 },
             )
         }
@@ -317,15 +392,20 @@ private fun TodayScreen(
     onEditTask: (TaskItem) -> Unit,
     onLogDuration: (TaskItem) -> Unit,
     onCreateCounter: () -> Unit,
+    onInspectCounter: (CounterItem) -> Unit,
     onEditCounter: (CounterItem) -> Unit,
     onLogCounter: (CounterItem) -> Unit,
     onAddLog: () -> Unit,
     onEditLog: (DayLogEntry) -> Unit,
+    onEditCategory: (TimeCategory) -> Unit,
 ) {
     val snap = vm.snapshot
-    var expandedCounters by remember { mutableStateOf(setOf<String>()) }
-    // Groups with nothing left to do start folded; a tap flips a group from its default, per day
+    // Task view mode: true = Focus ("Push now" vs "Can delay"), false = By Time (Morning/Day/Evening)
+    var focusMode by remember { mutableStateOf(true) }
+    var selectedCategoryKey by remember { mutableStateOf<String?>(null) }
+    var flippedFocusTiers by remember(snap?.logicalDate) { mutableStateOf(setOf<FocusTier>()) }
     var flippedGroups by remember(snap?.logicalDate) { mutableStateOf(setOf<DayPart>()) }
+    var logsExpanded by remember(snap?.logicalDate) { mutableStateOf(false) }
 
     Scaffold(
         containerColor = DSColors.Bg,
@@ -454,17 +534,180 @@ private fun TodayScreen(
                     }
                 }
             } else {
-                // Counters Section Header + Cards
-                item {
+                val categories = snap.categories
+                val activeCatFilter = selectedCategoryKey?.takeIf { key ->
+                    categories.any { it.key == key }
+                }
+
+                // 1) Top Weekly Pulse + Interactive Category Filter
+                item(key = "weekly_pulse_card") {
+                    WeeklyPulseCard(
+                        categories = categories,
+                        timeSummary = snap.timeSummary,
+                        weekSummary = snap.timeWeekSummary,
+                        activeTimer = snap.activeTimer,
+                        selectedCategoryKey = activeCatFilter,
+                        tasks = snap.tasks,
+                        counters = snap.counters,
+                        onSelectCategory = { key ->
+                            selectedCategoryKey = if (selectedCategoryKey == key) null else key
+                        },
+                        onEditCategory = onEditCategory,
+                        onAddLog = onAddLog,
+                        onStartTimer = { cat -> vm.startTimer(cat) },
+                        onStopTimer = { discard -> vm.stopTimer(discard) },
+                        onOpenGraphs = onOpenGraphs,
+                    )
+                }
+
+                // 2) Tasks Section (Focus vs By Time)
+                val visibleTasks = if (activeCatFilter != null) {
+                    snap.tasks.filter { it.timeCategory.equals(activeCatFilter, ignoreCase = true) }
+                } else {
+                    snap.tasks
+                }
+
+                item(key = "tasks_header") {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            val filterCat = TimeCategory.find(categories, activeCatFilter)
+                            Text(
+                                if (filterCat != null) "${filterCat.name} tasks" else "Tasks",
+                                color = if (filterCat != null) TimeColors.forCategory(filterCat) else DSColors.Text,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                buildString {
+                                    append("Ends ${snap.settings.dayStartHour}:00 AM")
+                                    if (snap.upcomingCount > 0) append(" · ${snap.upcomingCount} later")
+                                },
+                                color = DSColors.Muted,
+                                fontSize = 11.sp,
+                            )
+                        }
+                        Surface(
+                            color = DSColors.Card,
+                            shape = RoundedCornerShape(9.dp),
+                            border = BorderStroke(1.dp, DSColors.Border),
+                        ) {
+                            Row(modifier = Modifier.padding(2.dp)) {
+                                Surface(
+                                    color = if (focusMode) DSColors.Accent.copy(alpha = 0.22f) else Color.Transparent,
+                                    shape = RoundedCornerShape(7.dp),
+                                    modifier = Modifier.clickable { focusMode = true },
+                                ) {
+                                    Text(
+                                        "Focus",
+                                        color = if (focusMode) DSColors.Accent else DSColors.Muted,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (focusMode) FontWeight.Bold else FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    )
+                                }
+                                Surface(
+                                    color = if (!focusMode) DSColors.Accent.copy(alpha = 0.22f) else Color.Transparent,
+                                    shape = RoundedCornerShape(7.dp),
+                                    modifier = Modifier.clickable { focusMode = false },
+                                ) {
+                                    Text(
+                                        "By Time",
+                                        color = if (!focusMode) DSColors.Accent else DSColors.Muted,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (!focusMode) FontWeight.Bold else FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (visibleTasks.isEmpty()) {
+                    item(key = "tasks_empty") {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = DSColors.Card),
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, DSColors.Border),
+                        ) {
+                            Text(
+                                if (activeCatFilter != null) {
+                                    "No tasks linked to this category today — tap category again to show all."
+                                } else {
+                                    "No tasks yet — tap + to add one"
+                                },
+                                color = DSColors.Muted,
+                                fontSize = 13.sp,
+                                modifier = Modifier.padding(14.dp),
+                            )
+                        }
+                    }
+                } else if (focusMode) {
+                    val focusGroups = groupTasksByFocus(visibleTasks)
+                    focusGroups.forEach { fg ->
+                        item(key = "focus_${fg.tier.name}") {
+                            val collapsed = fg.tier.defaultFolded != (fg.tier in flippedFocusTiers)
+                            FocusGroupCard(
+                                group = fg,
+                                snapshot = snap,
+                                categories = categories,
+                                collapsed = collapsed,
+                                onToggleCollapsed = {
+                                    flippedFocusTiers = if (fg.tier in flippedFocusTiers) {
+                                        flippedFocusTiers - fg.tier
+                                    } else {
+                                        flippedFocusTiers + fg.tier
+                                    }
+                                },
+                                onToggle = { vm.toggleTask(it) },
+                                onSkip = { vm.skipTask(it) },
+                                onToggleSubtask = { task, sub -> vm.toggleSubtask(task, sub) },
+                                onEdit = onEditTask,
+                                onLogDuration = onLogDuration,
+                            )
+                        }
+                    }
+                } else {
+                    val groups = groupTasks(visibleTasks)
+                    groups.forEach { group ->
+                        item(key = "group_${group.part.name}") {
+                            val collapsed = group.allDone != (group.part in flippedGroups)
+                            GroupCard(
+                                group = group,
+                                snapshot = snap,
+                                categories = categories,
+                                collapsed = collapsed,
+                                onToggleCollapsed = {
+                                    flippedGroups = if (group.part in flippedGroups) flippedGroups - group.part
+                                    else flippedGroups + group.part
+                                },
+                                onAdd = { onAddTask(group.part) },
+                                onToggle = { vm.toggleTask(it) },
+                                onSkip = { vm.skipTask(it) },
+                                onToggleSubtask = { task, sub -> vm.toggleSubtask(task, sub) },
+                                onEdit = onEditTask,
+                                onLogDuration = onLogDuration,
+                            )
+                        }
+                    }
+                }
+
+                // 3) Compact 2-Column Counters Grid
+                item(key = "counters_header") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text(
                             "Counters",
-                            color = DSColors.Muted,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            color = DSColors.Text,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
                             modifier = Modifier.weight(1f),
                         )
                         Surface(
@@ -476,123 +719,74 @@ private fun TodayScreen(
                             Text(
                                 "+ Counter",
                                 color = DSColors.Amber,
-                                fontSize = 12.sp,
+                                fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
                             )
                         }
                     }
                 }
 
-                if (snap.counters.isEmpty()) {
-                    item {
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = DSColors.Card),
-                            shape = RoundedCornerShape(16.dp),
-                            border = BorderStroke(1.dp, DSColors.Border),
-                        ) {
-                            Text(
-                                "No counters yet — tap + Counter for calories, water, protein, etc.",
-                                color = DSColors.Muted,
-                                fontSize = 13.sp,
-                                modifier = Modifier.padding(16.dp),
-                            )
+                val visibleCounters = if (activeCatFilter != null) {
+                    snap.counters.filter { it.timeCategory.equals(activeCatFilter, ignoreCase = true) }
+                } else {
+                    snap.counters
+                }
+                if (visibleCounters.isEmpty()) {
+                    if (activeCatFilter == null) {
+                        item(key = "counters_empty") {
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = DSColors.Card),
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, DSColors.Border),
+                            ) {
+                                Text(
+                                    "No counters yet — tap + Counter for calories, water, work minutes, etc.",
+                                    color = DSColors.Muted,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.padding(14.dp),
+                                )
+                            }
                         }
                     }
                 } else {
-                    snap.counters.forEach { counter ->
-                        item(key = "counter_${counter.id}") {
-                            val isExpanded = counter.id in expandedCounters
-                            CounterCard(
-                                counter = counter,
-                                timezone = snap.settings.timezone,
-                                expanded = isExpanded,
-                                onToggleExpand = {
-                                    expandedCounters = if (isExpanded) {
-                                        expandedCounters - counter.id
-                                    } else {
-                                        expandedCounters + counter.id
-                                    }
-                                },
-                                onQuickAdd = { amount -> vm.addCounterEntry(counter.id, amount) },
-                                onCustomLog = { onLogCounter(counter) },
-                                onEditCounter = { onEditCounter(counter) },
-                                onDeleteEntry = { vm.deleteCounterEntry(it.id) },
-                            )
+                    val rows = visibleCounters.chunked(2)
+                    rows.forEachIndexed { rowIdx, pair ->
+                        item(key = "counter_row_$rowIdx") {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                pair.forEach { counter ->
+                                    CompactCounterTile(
+                                        counter = counter,
+                                        category = TimeCategory.find(categories, counter.timeCategory),
+                                        onTap = { onInspectCounter(counter) },
+                                        onQuickAdd = { amount -> vm.addCounterEntry(counter.id, amount) },
+                                        onCustomLog = { onLogCounter(counter) },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                if (pair.size == 1) {
+                                    Spacer(Modifier.weight(1f))
+                                }
+                            }
                         }
                     }
                 }
 
-                item(key = "quick_log_card") {
-                    QuickLogCard(
+                // 4) Compact Today's Log Entries (collapsible)
+                item(key = "day_logs_card") {
+                    DayLogsCard(
                         logs = snap.logs,
-                        timeSummary = snap.timeSummary,
-                        weekSummary = snap.timeWeekSummary,
-                        activeTimer = snap.activeTimer,
+                        categories = categories,
                         timezone = snap.settings.timezone,
+                        expanded = logsExpanded,
+                        onToggleExpanded = { logsExpanded = !logsExpanded },
                         onAdd = onAddLog,
                         onEdit = onEditLog,
                         onDelete = { vm.deleteLog(it.id) },
-                        onStartTimer = { cat -> vm.startTimer(cat) },
-                        onStopTimer = { discard -> vm.stopTimer(discard) },
-                        onOpenGraphs = onOpenGraphs,
                     )
-                }
-
-                item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("Tasks", color = DSColors.Muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            buildString {
-                                append("  ·  day ends ${snap.settings.dayStartHour}:00 AM")
-                                if (snap.upcomingCount > 0) append(" · ${snap.upcomingCount} later")
-                            },
-                            color = DSColors.Muted,
-                            fontSize = 11.sp,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-
-                val groups = groupTasks(snap.tasks)
-                if (groups.isEmpty()) {
-                    item {
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = DSColors.Card),
-                            shape = RoundedCornerShape(16.dp),
-                            border = BorderStroke(1.dp, DSColors.Border),
-                        ) {
-                            Text(
-                                "No tasks yet — tap + to add one",
-                                color = DSColors.Muted,
-                                fontSize = 13.sp,
-                                modifier = Modifier.padding(16.dp),
-                            )
-                        }
-                    }
-                }
-                groups.forEach { group ->
-                    item(key = "group_${group.part.name}") {
-                        val collapsed = group.allDone != (group.part in flippedGroups)
-                        GroupCard(
-                            group = group,
-                            snapshot = snap,
-                            collapsed = collapsed,
-                            onToggleCollapsed = {
-                                flippedGroups = if (group.part in flippedGroups) flippedGroups - group.part
-                                else flippedGroups + group.part
-                            },
-                            onAdd = { onAddTask(group.part) },
-                            onToggle = { vm.toggleTask(it) },
-                            onSkip = { vm.skipTask(it) },
-                            onToggleSubtask = { task, sub -> vm.toggleSubtask(task, sub) },
-                            onEdit = onEditTask,
-                            onLogDuration = onLogDuration,
-                        )
-                    }
                 }
 
                 item { Spacer(Modifier.height(72.dp)) }
@@ -745,207 +939,377 @@ private fun UpdateBanner(
 }
 
 @Composable
-private fun CounterCard(
+private fun CompactCounterTile(
     counter: CounterItem,
-    timezone: String,
-    expanded: Boolean,
-    onToggleExpand: () -> Unit,
+    category: TimeCategory?,
+    onTap: () -> Unit,
     onQuickAdd: (Int) -> Unit,
     onCustomLog: () -> Unit,
-    onEditCounter: () -> Unit,
-    onDeleteEntry: (CounterEntry) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
+    val catColor = category?.let { TimeColors.forCategory(it) }
+    val evalColor = counter.evaluation?.let { TimeColors.forEvalStatus(it.status) }
     val barColor = when {
-        !counter.hasTarget -> DSColors.Accent
+        !counter.hasTarget -> catColor ?: DSColors.Accent
         counter.isMaxLimit && counter.remaining < 0 -> DSColors.Red
         counter.isMaxLimit -> DSColors.Amber
         counter.remaining <= 0 -> DSColors.Green
-        else -> DSColors.Accent
+        else -> catColor ?: DSColors.Accent
     }
+    val containerBg = if (catColor != null) catColor.copy(alpha = 0.08f) else DSColors.Card
+    val borderColor = if (catColor != null) catColor.copy(alpha = 0.30f) else DSColors.Border
+
+    Surface(
+        modifier = modifier.clickable(onClick = onTap),
+        color = containerBg,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, borderColor),
+    ) {
+        Row(modifier = Modifier.height(IntrinsicSize.Min)) {
+            if (catColor != null) {
+                Box(
+                    modifier = Modifier
+                        .width(3.5.dp)
+                        .fillMaxHeight()
+                        .background(catColor),
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        counter.shortName,
+                        color = DSColors.Muted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (evalColor != null && counter.evaluation?.status != "flexible") {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(evalColor),
+                        )
+                    }
+                }
+                Row(verticalAlignment = Alignment.Bottom) {
+                    Text(
+                        formatCompactCount(counter.total),
+                        color = DSColors.Text,
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    val suffix = if (counter.hasTarget) {
+                        "/${formatCompactCount(counter.target)}${counter.unitSuffix}"
+                    } else {
+                        counter.unitSuffix
+                    }
+                    if (suffix.isNotEmpty()) {
+                        Text(
+                            suffix,
+                            color = DSColors.Muted,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(bottom = 2.dp),
+                        )
+                    }
+                }
+                if (counter.hasTarget) {
+                    LinearProgressIndicator(
+                        progress = { counter.progressFraction() },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp)),
+                        color = barColor,
+                        trackColor = DSColors.CardElevated,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    val shownQuicks = counter.quickAdds.take(2)
+                    shownQuicks.forEach { amount ->
+                        Surface(
+                            color = DSColors.CardElevated,
+                            shape = RoundedCornerShape(7.dp),
+                            border = BorderStroke(1.dp, DSColors.Border),
+                            modifier = Modifier.clickable { onQuickAdd(amount) },
+                        ) {
+                            Text(
+                                if (amount > 0) "+${formatCompactCount(amount)}" else formatCompactCount(amount),
+                                color = DSColors.Amber,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                    if (shownQuicks.size < 2) {
+                        Surface(
+                            color = DSColors.Accent.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(7.dp),
+                            modifier = Modifier.clickable(onClick = onCustomLog),
+                        ) {
+                            Text(
+                                "+",
+                                color = DSColors.Accent,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CounterDetailDialog(
+    counter: CounterItem,
+    category: TimeCategory?,
+    timezone: String,
+    onQuickAdd: (Int) -> Unit,
+    onCustomLog: () -> Unit,
+    onEdit: () -> Unit,
+    onDeleteEntry: (CounterEntry) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val catColor = category?.let { TimeColors.forCategory(it) }
     val statusColor = when {
         !counter.hasTarget -> DSColors.Muted
         counter.isMaxLimit && counter.remaining < 0 -> DSColors.Red
         counter.isMaxLimit -> DSColors.Green
         counter.remaining <= 0 -> DSColors.Green
-        else -> DSColors.Muted
+        else -> DSColors.Accent
     }
-
-    Card(
-        colors = CardDefaults.cardColors(containerColor = DSColors.Card),
-        shape = RoundedCornerShape(18.dp),
-        border = BorderStroke(1.dp, DSColors.Border),
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(onClick = onToggleExpand),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = DSColors.Card,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            counter.name,
-                            color = DSColors.Muted,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        if (counter.pinned) {
-                            Text("· Widget", color = DSColors.Accent, fontSize = 11.sp)
-                        }
-                    }
-                    if (counter.evaluation != null) {
-                        Spacer(Modifier.height(3.dp))
-                        EvaluationBadge(evaluation = counter.evaluation)
-                    }
-                    Row(verticalAlignment = Alignment.Bottom) {
-                        Text(
-                            "${counter.total}",
-                            color = DSColors.Text,
-                            fontSize = 26.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        val suffix = if (counter.hasTarget) {
-                            " / ${counter.target}${counter.unitSuffix}"
-                        } else {
-                            counter.unitSuffix
-                        }
-                        if (suffix.isNotEmpty()) {
+                    Text(counter.name, color = DSColors.Text, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    if (category != null && catColor != null) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.size(7.dp).clip(CircleShape).background(catColor))
+                            Spacer(Modifier.width(5.dp))
                             Text(
-                                suffix,
-                                color = DSColors.Muted,
-                                fontSize = 14.sp,
-                                modifier = Modifier.padding(bottom = 3.dp),
+                                "${category.name}${if (category.description.isNotBlank()) " · ${category.description}" else ""}",
+                                color = catColor,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
                 }
-                Column(horizontalAlignment = Alignment.End) {
-                    Text(
-                        text = counter.statusLabel(),
-                        color = statusColor,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 13.sp,
-                    )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "${counter.entries.size} log${if (counter.entries.size == 1) "" else "s"} ${if (expanded) "▲" else "▼"}",
-                            color = DSColors.Muted,
-                            fontSize = 11.sp,
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = "Edit",
-                            color = DSColors.Accent,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier
-                                .clickable(onClick = onEditCounter)
-                                .padding(horizontal = 4.dp, vertical = 2.dp),
-                        )
-                    }
+                TextButton(onClick = onEdit) {
+                    Text("Edit", color = DSColors.Accent, fontWeight = FontWeight.SemiBold)
                 }
             }
-
-            if (counter.hasTarget) {
-                Spacer(Modifier.height(10.dp))
-                LinearProgressIndicator(
-                    progress = { counter.progressFraction() },
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.fillMaxWidth()) {
+                    Text("${counter.total}", color = DSColors.Text, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                    val suffix = if (counter.hasTarget) " / ${counter.target}${counter.unitSuffix}" else counter.unitSuffix
+                    if (suffix.isNotEmpty()) {
+                        Text(suffix, color = DSColors.Muted, fontSize = 14.sp, modifier = Modifier.padding(bottom = 3.dp))
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Text(counter.statusLabel(), color = statusColor, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+                if (counter.evaluation != null) {
+                    EvaluationBadge(evaluation = counter.evaluation)
+                    if (counter.evaluation.detail.isNotBlank()) {
+                        Text(counter.evaluation.detail, color = DSColors.Muted, fontSize = 11.sp)
+                    }
+                }
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(8.dp)
-                        .clip(RoundedCornerShape(4.dp)),
-                    color = barColor,
-                    trackColor = DSColors.CardElevated,
-                )
-            }
-
-            Spacer(Modifier.height(12.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                counter.quickAdds.forEach { amount ->
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    counter.quickAdds.forEach { amount ->
+                        Surface(
+                            color = DSColors.CardElevated,
+                            shape = RoundedCornerShape(9.dp),
+                            border = BorderStroke(1.dp, DSColors.Border),
+                            modifier = Modifier.clickable { onQuickAdd(amount) },
+                        ) {
+                            Text(
+                                if (amount > 0) "+$amount" else "$amount",
+                                color = DSColors.Amber,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
                     Surface(
-                        color = DSColors.CardElevated,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, DSColors.Border),
-                        modifier = Modifier.clickable { onQuickAdd(amount) },
+                        color = DSColors.Accent.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(9.dp),
+                        border = BorderStroke(1.dp, DSColors.Accent.copy(alpha = 0.5f)),
+                        modifier = Modifier.clickable(onClick = onCustomLog),
                     ) {
                         Text(
-                            if (amount > 0) "+$amount" else "$amount",
-                            color = DSColors.Amber,
+                            "+ Custom",
+                            color = DSColors.Accent,
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 13.sp,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
                         )
                     }
                 }
-                Surface(
-                    color = DSColors.Accent.copy(alpha = 0.16f),
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, DSColors.Accent.copy(alpha = 0.5f)),
-                    modifier = Modifier.clickable(onClick = onCustomLog),
-                ) {
-                    Text(
-                        "+ Custom",
-                        color = DSColors.Accent,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 13.sp,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                    )
-                }
-            }
-
-            if (expanded) {
-                Spacer(Modifier.height(12.dp))
                 HorizontalDivider(color = DSColors.Border)
-                Spacer(Modifier.height(8.dp))
                 if (counter.entries.isEmpty()) {
-                    Text("No entries logged for ${counter.logicalDate} yet.", color = DSColors.Muted, fontSize = 13.sp)
+                    Text("No entries logged for ${counter.logicalDate} yet.", color = DSColors.Muted, fontSize = 12.sp)
                 } else {
                     counter.entries.reversed().forEach { entry ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 5.dp),
+                                .padding(vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            val timeStr = DayShiftJson.formatLocalTime(entry.loggedAt, timezone)
                             Text(
-                                timeStr,
+                                DayShiftJson.formatLocalTime(entry.loggedAt, timezone),
                                 color = DSColors.Muted,
-                                fontSize = 12.sp,
-                                modifier = Modifier.width(44.dp),
+                                fontSize = 11.sp,
+                                modifier = Modifier.width(42.dp),
                             )
                             Text(
                                 entry.label,
                                 color = DSColors.Text,
-                                fontSize = 13.sp,
+                                fontSize = 12.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
                             )
                             Text(
-                                text = if (entry.amount > 0) "+${entry.amount}" else "${entry.amount}",
+                                if (entry.amount > 0) "+${entry.amount}" else "${entry.amount}",
                                 color = if (entry.amount > 0) DSColors.Amber else DSColors.Green,
                                 fontWeight = FontWeight.SemiBold,
-                                fontSize = 13.sp,
+                                fontSize = 12.sp,
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
                                 "×",
                                 color = DSColors.Muted,
-                                fontSize = 16.sp,
+                                fontSize = 15.sp,
                                 modifier = Modifier
                                     .clickable { onDeleteEntry(entry) }
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    .padding(horizontal = 4.dp),
                             )
                         }
                     }
                 }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close", color = DSColors.Accent) }
+        },
+    )
+}
+
+@Composable
+private fun FocusGroupCard(
+    group: FocusGroup,
+    snapshot: DaySnapshot,
+    categories: List<TimeCategory>,
+    collapsed: Boolean,
+    onToggleCollapsed: () -> Unit,
+    onToggle: (TaskItem) -> Unit,
+    onSkip: (TaskItem) -> Unit,
+    onToggleSubtask: (TaskItem, Subtask) -> Unit,
+    onEdit: (TaskItem) -> Unit,
+    onLogDuration: (TaskItem) -> Unit,
+) {
+    val tierColor = when (group.tier) {
+        FocusTier.PUSH -> DSColors.Red
+        FocusTier.TODAY -> DSColors.Accent
+        FocusTier.DELAY -> DSColors.Muted
+        FocusTier.DONE -> DSColors.Green
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onToggleCollapsed)
+                .padding(horizontal = 2.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(tierColor),
+            )
+            Spacer(Modifier.width(7.dp))
+            Text(
+                group.tier.title,
+                color = if (group.tier == FocusTier.PUSH) DSColors.Text else tierColor,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                "${group.tasks.size}",
+                color = tierColor,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                if (collapsed) "▸" else "▾",
+                color = DSColors.Muted,
+                fontSize = 12.sp,
+            )
+            Spacer(Modifier.weight(1f))
+            if (!collapsed) {
+                Text(
+                    group.tier.subtitle,
+                    color = DSColors.Muted.copy(alpha = 0.75f),
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (!collapsed) {
+            group.tasks.forEach { task ->
+                TaskRow(
+                    task = task,
+                    category = TimeCategory.find(categories, task.timeCategory),
+                    doneTime = if (task.completed) {
+                        DayShiftJson.tickTimeOnDay(task.completedAt, snapshot.logicalDate, snapshot.settings)
+                    } else {
+                        null
+                    },
+                    waitingLabel = task.availableOn?.takeIf { task.isWaiting }
+                        ?.let { DayShiftJson.formatReadyOn(it, snapshot.logicalDate) },
+                    onToggle = { onToggle(task) },
+                    onSkip = { onSkip(task) },
+                    onToggleSubtask = { onToggleSubtask(task, it) },
+                    onEdit = { onEdit(task) },
+                    onLogDuration = { onLogDuration(task) },
+                )
             }
         }
     }
@@ -956,6 +1320,7 @@ private fun CounterCard(
 private fun GroupCard(
     group: TaskGroup,
     snapshot: DaySnapshot,
+    categories: List<TimeCategory>,
     collapsed: Boolean,
     onToggleCollapsed: () -> Unit,
     onAdd: () -> Unit,
@@ -966,68 +1331,61 @@ private fun GroupCard(
     onLogDuration: (TaskItem) -> Unit,
 ) {
     val accentColor = DSColors.Accent
-    Card(
-        colors = CardDefaults.cardColors(containerColor = DSColors.Card),
-        shape = RoundedCornerShape(18.dp),
-        border = BorderStroke(1.dp, DSColors.Border),
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(onClick = onToggleCollapsed),
-                verticalAlignment = Alignment.CenterVertically,
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onToggleCollapsed)
+                .padding(horizontal = 2.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "${if (collapsed) "▸" else "▾"}  ${group.part.label}",
+                color = DSColors.Text,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                "${group.doneCount}/${group.activeCount}${if (group.allDone) " ✓" else ""}",
+                color = if (group.allDone) DSColors.Green else accentColor,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.width(8.dp))
+            Surface(
+                color = accentColor.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(7.dp),
+                modifier = Modifier.clickable(onClick = onAdd),
             ) {
                 Text(
-                    "${if (collapsed) "▸" else "▾"}  ${group.part.label}",
-                    color = DSColors.Text,
-                    fontSize = 16.sp,
+                    "+",
+                    color = accentColor,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                 )
-                Text(
-                    "${group.doneCount}/${group.activeCount}${if (group.allDone) " ✓" else ""}",
-                    color = if (group.allDone) DSColors.Green else accentColor,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(Modifier.width(10.dp))
-                Surface(
-                    color = accentColor.copy(alpha = 0.16f),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.clickable(onClick = onAdd),
-                ) {
-                    Text(
-                        "+ Add",
-                        color = accentColor,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                    )
-                }
             }
+        }
 
-            if (!collapsed) {
-                Spacer(Modifier.height(4.dp))
-                group.tasks.forEachIndexed { idx, task ->
-                    if (idx > 0) HorizontalDivider(color = DSColors.Border.copy(alpha = 0.6f))
-                    TaskRow(
-                        task = task,
-                        accentColor = accentColor,
-                        doneTime = if (task.completed) {
-                            DayShiftJson.tickTimeOnDay(task.completedAt, snapshot.logicalDate, snapshot.settings)
-                        } else {
-                            null
-                        },
-                        waitingLabel = task.availableOn?.takeIf { task.isWaiting }
-                            ?.let { DayShiftJson.formatReadyOn(it, snapshot.logicalDate) },
-                        onToggle = { onToggle(task) },
-                        onSkip = { onSkip(task) },
-                        onToggleSubtask = { onToggleSubtask(task, it) },
-                        onEdit = { onEdit(task) },
-                        onLogDuration = { onLogDuration(task) },
-                    )
-                }
+        if (!collapsed) {
+            group.tasks.forEach { task ->
+                TaskRow(
+                    task = task,
+                    category = TimeCategory.find(categories, task.timeCategory),
+                    doneTime = if (task.completed) {
+                        DayShiftJson.tickTimeOnDay(task.completedAt, snapshot.logicalDate, snapshot.settings)
+                    } else {
+                        null
+                    },
+                    waitingLabel = task.availableOn?.takeIf { task.isWaiting }
+                        ?.let { DayShiftJson.formatReadyOn(it, snapshot.logicalDate) },
+                    onToggle = { onToggle(task) },
+                    onSkip = { onSkip(task) },
+                    onToggleSubtask = { onToggleSubtask(task, it) },
+                    onEdit = { onEdit(task) },
+                    onLogDuration = { onLogDuration(task) },
+                )
             }
         }
     }
@@ -1036,7 +1394,7 @@ private fun GroupCard(
 @Composable
 private fun TaskRow(
     task: TaskItem,
-    accentColor: Color,
+    category: TimeCategory?,
     doneTime: String?,
     waitingLabel: String?,
     onToggle: () -> Unit,
@@ -1045,177 +1403,243 @@ private fun TaskRow(
     onEdit: () -> Unit,
     onLogDuration: () -> Unit,
 ) {
+    val mutedState = task.completed || task.skipped || task.isWaiting
+    val catColor = category?.let { TimeColors.forCategory(it) }
+    val stripeColor = when {
+        task.skipped -> DSColors.Red.copy(alpha = 0.45f)
+        task.completed -> (catColor ?: DSColors.Green).copy(alpha = 0.45f)
+        catColor != null -> catColor
+        else -> DSColors.Border
+    }
+    val cardBg = when {
+        mutedState -> DSColors.Card.copy(alpha = 0.72f)
+        catColor != null -> catColor.copy(alpha = 0.08f)
+        else -> DSColors.Card
+    }
+    val cardBorder = when {
+        mutedState -> DSColors.Border.copy(alpha = 0.55f)
+        catColor != null -> catColor.copy(alpha = 0.28f)
+        else -> DSColors.Border
+    }
+    val checkAccent = catColor ?: DSColors.Accent
     val ringColor = when {
-        task.completed -> accentColor
+        task.completed -> checkAccent
         task.skipped -> DSColors.Red.copy(alpha = 0.65f)
         task.priority == 3 -> DSColors.Red
         task.priority == 2 -> DSColors.Amber
-        task.priority == 1 -> DSColors.Accent
+        catColor != null -> catColor.copy(alpha = 0.85f)
         task.isWaiting -> DSColors.Border
         else -> DSColors.Muted
     }
-    // Subtasks are open while the task is open; a done or skipped task folds them.
     var showSubtasks by remember(task.id, task.completed, task.skipped) {
         mutableStateOf(!task.completed && !task.skipped)
     }
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(onClick = onEdit)
-                .padding(vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(26.dp)
-                    .clip(CircleShape)
-                    .background(
-                        when {
-                            task.completed -> accentColor
-                            task.skipped -> DSColors.Red.copy(alpha = 0.22f)
-                            else -> Color.Transparent
-                        }
-                    )
-                    .border(2.dp, ringColor, CircleShape)
-                    .clickable { if (task.skipped) onSkip() else onToggle() },
-                contentAlignment = Alignment.Center,
-            ) {
-                if (task.completed) {
-                    Text("✓", color = DSColors.Bg, fontSize = 14.sp, fontWeight = FontWeight.ExtraBold)
-                } else if (task.skipped) {
-                    Text("✕", color = DSColors.Red, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
-                }
-            }
 
-            Spacer(Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = task.title,
-                    color = if (task.completed || task.skipped || task.isWaiting) DSColors.Muted else DSColors.Text,
-                    fontSize = 15.sp,
-                    textDecoration = if (task.completed || task.skipped) TextDecoration.LineThrough else TextDecoration.None,
-                )
-                if (task.evaluation != null) {
-                    Spacer(Modifier.height(2.dp))
-                    EvaluationBadge(evaluation = task.evaluation)
-                }
-                val durationLabel = if (task.completed && task.durationMin > 0) {
-                    DayShiftJson.formatDuration(task.durationMin)
-                } else {
-                    null
-                }
-                val statusText = when {
-                    task.skipped -> "✕ Not done"
-                    waitingLabel != null -> "⏳ $waitingLabel"
-                    durationLabel != null && doneTime != null -> "✓ $durationLabel · ticked $doneTime"
-                    durationLabel != null -> "✓ $durationLabel"
-                    doneTime != null -> "✓ ticked $doneTime"
-                    else -> null
-                }
-                if (statusText != null) {
-                    Text(
-                        text = statusText,
-                        color = when {
-                            task.skipped -> DSColors.Red.copy(alpha = 0.85f)
-                            waitingLabel != null -> DSColors.Amber
-                            else -> accentColor
-                        },
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                }
-                if (task.listName.isNotBlank() || task.notes.isNotBlank()) {
-                    val meta = buildString {
-                        if (task.listName.isNotBlank()) append(task.listName)
-                        if (task.listName.isNotBlank() && task.notes.isNotBlank()) append(" · ")
-                        if (task.notes.isNotBlank()) append(task.notes)
-                    }
-                    Text(
-                        text = meta,
-                        color = DSColors.Muted,
-                        fontSize = 12.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            if (!task.completed && !task.skipped && !task.isWaiting) {
-                Spacer(Modifier.width(6.dp))
-                Surface(
-                    color = DSColors.CardElevated,
-                    shape = RoundedCornerShape(6.dp),
-                    modifier = Modifier.clickable(onClick = onSkip),
-                ) {
-                    Text(
-                        "✕",
-                        color = DSColors.Muted,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                    )
-                }
-            }
-
-            if (!task.isWaiting || task.completed) {
-                Spacer(Modifier.width(6.dp))
-                val hasDuration = task.completed && task.durationMin > 0
-                Surface(
-                    color = if (hasDuration) DSColors.Amber.copy(alpha = 0.16f) else DSColors.CardElevated,
-                    shape = RoundedCornerShape(6.dp),
-                    border = if (hasDuration) BorderStroke(1.dp, DSColors.Amber.copy(alpha = 0.45f)) else null,
-                    modifier = Modifier.clickable(onClick = onLogDuration),
-                ) {
-                    Text(
-                        if (hasDuration) DayShiftJson.formatDuration(task.durationMin) else "⏱",
-                        color = if (hasDuration) DSColors.Amber else DSColors.Muted,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                    )
-                }
-            }
-
-            if (task.subtasks.isNotEmpty()) {
-                Spacer(Modifier.width(8.dp))
-                Surface(
-                    color = DSColors.CardElevated,
-                    shape = RoundedCornerShape(6.dp),
-                    modifier = Modifier.clickable { showSubtasks = !showSubtasks },
-                ) {
-                    Text(
-                        "${task.subtasksDone}/${task.subtasks.size} ${if (showSubtasks) "▴" else "▾"}",
-                        color = if (task.subtasksDone == task.subtasks.size) accentColor else DSColors.Muted,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                    )
-                }
-            }
-
-            if (task.isRecurring) {
-                Spacer(Modifier.width(6.dp))
-                val tag = if (task.streak >= 2) "🔥 ${task.streak}" else "↻"
-                Surface(
-                    color = DSColors.CardElevated,
-                    shape = RoundedCornerShape(6.dp),
-                ) {
-                    Text(
-                        tag,
-                        color = if (task.streak >= 2) DSColors.Amber else accentColor,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                    )
-                }
-            }
+    val ev = task.evaluation
+    val has7dBar = ev != null && ev.target7d > 0 && ev.status != "flexible"
+    val evalColor = ev?.let { TimeColors.forEvalStatus(it.status) } ?: DSColors.Muted
+    val evalFrac = if (has7dBar && ev != null) {
+        (ev.actual7d.toFloat() / ev.target7d.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val rightBadgeText: String? = when {
+        task.skipped -> "✕ Not done"
+        task.completed && task.durationMin > 0 -> "✓ ${DayShiftJson.formatDuration(task.durationMin)}"
+        task.completed -> "✓"
+        waitingLabel != null -> waitingLabel
+        has7dBar && ev != null -> if (ev.mode == "weekly_volume") {
+            "${DayShiftJson.formatDurationOrZero(ev.actual7d)}/${DayShiftJson.formatDuration(ev.target7d)}"
+        } else {
+            "${ev.actual7d}/${ev.target7d}d"
         }
+        task.evalMode == "flexible" || task.importance == "optional" -> "flex"
+        else -> null
+    }
+    val rightBadgeColor: Color = when {
+        task.skipped -> DSColors.Red.copy(alpha = 0.85f)
+        task.completed -> checkAccent
+        waitingLabel != null -> DSColors.Amber
+        has7dBar -> evalColor
+        else -> DSColors.Muted
+    }
 
-        if (showSubtasks && task.subtasks.isNotEmpty()) {
-            Column(modifier = Modifier.padding(start = 34.dp, bottom = 8.dp)) {
-                task.subtasks.forEach { sub ->
-                    SubtaskRow(subtask = sub, accentColor = accentColor, onToggle = { onToggleSubtask(sub) })
+    Surface(
+        color = cardBg,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, cardBorder),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Min),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(4.dp)
+                        .fillMaxHeight()
+                        .background(stripeColor),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onEdit)
+                            .padding(start = 10.dp, end = 10.dp, top = 9.dp, bottom = if (has7dBar && !mutedState) 6.dp else 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        task.completed -> checkAccent
+                                        task.skipped -> DSColors.Red.copy(alpha = 0.22f)
+                                        else -> Color.Transparent
+                                    }
+                                )
+                                .border(2.dp, ringColor, CircleShape)
+                                .clickable { if (task.skipped) onSkip() else onToggle() },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (task.completed) {
+                                Text("✓", color = DSColors.Bg, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
+                            } else if (task.skipped) {
+                                Text("✕", color = DSColors.Red, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
+                            }
+                        }
+
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = task.title,
+                                color = if (mutedState) DSColors.Muted else DSColors.Text,
+                                fontSize = 14.sp,
+                                fontWeight = if (mutedState) FontWeight.Normal else FontWeight.SemiBold,
+                                textDecoration = if (task.completed || task.skipped) TextDecoration.LineThrough else TextDecoration.None,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (category != null && catColor != null) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(if (mutedState) catColor.copy(alpha = 0.5f) else catColor),
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            category.shortLabel,
+                                            color = if (mutedState) DSColors.Muted else catColor,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    }
+                                }
+                                if (task.subtasks.isNotEmpty()) {
+                                    Text(
+                                        "${task.subtasksDone}/${task.subtasks.size} ${if (showSubtasks) "▴" else "▾"}",
+                                        color = if (task.subtasksDone == task.subtasks.size) checkAccent else DSColors.Muted,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.clickable { showSubtasks = !showSubtasks },
+                                    )
+                                }
+                                val subMeta = when {
+                                    task.completed && doneTime != null -> "ticked $doneTime"
+                                    !mutedState && task.defaultDurationMin > 0 -> "~${DayShiftJson.formatDuration(task.defaultDurationMin)}"
+                                    task.notes.isNotBlank() -> task.notes
+                                    else -> ""
+                                }
+                                if (subMeta.isNotBlank()) {
+                                    Text(
+                                        "· $subMeta",
+                                        color = DSColors.Muted.copy(alpha = 0.8f),
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+
+                        if (rightBadgeText != null) {
+                            Spacer(Modifier.width(6.dp))
+                            Surface(
+                                color = rightBadgeColor.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(7.dp),
+                            ) {
+                                Text(
+                                    rightBadgeText,
+                                    color = rightBadgeColor,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+
+                        if (!task.isWaiting || task.completed) {
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                "⏱",
+                                color = if (task.completed && task.durationMin > 0) DSColors.Amber else DSColors.Muted.copy(alpha = 0.7f),
+                                fontSize = 13.sp,
+                                modifier = Modifier
+                                    .clickable(onClick = onLogDuration)
+                                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                            )
+                        }
+
+                        if (!task.completed && !task.skipped && !task.isWaiting) {
+                            Text(
+                                "✕",
+                                color = DSColors.Muted.copy(alpha = 0.55f),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clickable(onClick = onSkip)
+                                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+
+                    if (has7dBar && !mutedState) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 10.dp, end = 10.dp, bottom = 7.dp)
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(TimeColors.Unlogged),
+                        ) {
+                            if (evalFrac > 0f) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(evalFrac)
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(2.dp))
+                                        .background(evalColor),
+                                )
+                            }
+                        }
+                    }
+
+                    if (showSubtasks && task.subtasks.isNotEmpty()) {
+                        Column(modifier = Modifier.padding(start = 38.dp, end = 10.dp, bottom = 8.dp)) {
+                            task.subtasks.forEach { sub ->
+                                SubtaskRow(subtask = sub, accentColor = checkAccent, onToggle = { onToggleSubtask(sub) })
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1417,6 +1841,7 @@ private fun StatPill(label: String, value: String, modifier: Modifier = Modifier
 @Composable
 private fun TaskEditorDialog(
     existing: TaskItem?,
+    categories: List<TimeCategory>,
     defaultRepeatRule: String,
     defaultTimeOfDay: String,
     refDate: String? = null,
@@ -1586,8 +2011,9 @@ private fun TaskEditorDialog(
                         }
                     }
                 }
-                Text("Activity time category (for ⏱ graphs)", color = DSColors.Muted, fontSize = 12.sp)
+                Text("Activity time category (colors task card & graphs)", color = DSColors.Muted, fontSize = 12.sp)
                 TimeCategoryPickerRow(
+                    categories = categories,
                     selectedKey = timeCategory,
                     onSelect = { timeCategory = it },
                 )
@@ -1768,6 +2194,7 @@ private fun TaskDurationDialog(
 @Composable
 private fun CounterEditorDialog(
     existing: CounterItem?,
+    categories: List<TimeCategory>,
     onDismiss: () -> Unit,
     onSave: (
         name: String,
@@ -1866,6 +2293,7 @@ private fun CounterEditorDialog(
                 }
                 Text("Count minutes in Time Graphs (optional)", color = DSColors.Muted, fontSize = 12.sp)
                 TimeCategoryPickerRow(
+                    categories = categories,
                     selectedKey = timeCategory,
                     onSelect = { timeCategory = it },
                 )
@@ -1924,47 +2352,69 @@ private fun CounterEditorDialog(
 /** Horizontal picker for linking a task or minute counter to an activity time category. */
 @Composable
 private fun TimeCategoryPickerRow(
+    categories: List<TimeCategory>,
     selectedKey: String,
     onSelect: (String) -> Unit,
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        val noneSelected = selectedKey.isBlank()
-        Surface(
-            color = if (noneSelected) DSColors.Accent.copy(alpha = 0.2f) else DSColors.CardElevated,
-            shape = RoundedCornerShape(8.dp),
-            border = BorderStroke(1.dp, if (noneSelected) DSColors.Accent else DSColors.Border),
-            modifier = Modifier.clickable { onSelect("") },
+    val selectedCat = TimeCategory.find(categories, selectedKey)
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(
-                "None",
-                color = if (noneSelected) DSColors.Accent else DSColors.Muted,
-                fontSize = 12.sp,
-                fontWeight = if (noneSelected) FontWeight.SemiBold else FontWeight.Normal,
-                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-            )
-        }
-        ActivityCategory.entries.forEach { cat ->
-            val active = selectedKey.equals(cat.key, ignoreCase = true)
-            val color = TimeColors.forCategory(cat)
+            val noneSelected = selectedKey.isBlank()
             Surface(
-                color = if (active) color.copy(alpha = 0.22f) else DSColors.CardElevated,
+                color = if (noneSelected) DSColors.Accent.copy(alpha = 0.2f) else DSColors.CardElevated,
                 shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, if (active) color else DSColors.Border),
-                modifier = Modifier.clickable { onSelect(if (active) "" else cat.key) },
+                border = BorderStroke(1.dp, if (noneSelected) DSColors.Accent else DSColors.Border),
+                modifier = Modifier.clickable { onSelect("") },
             ) {
                 Text(
-                    cat.shortLabel,
-                    color = if (active) color else DSColors.Muted,
+                    "None",
+                    color = if (noneSelected) DSColors.Accent else DSColors.Muted,
                     fontSize = 12.sp,
-                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                    fontWeight = if (noneSelected) FontWeight.SemiBold else FontWeight.Normal,
                     modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
                 )
             }
+            categories.forEach { cat ->
+                val active = selectedKey.equals(cat.key, ignoreCase = true)
+                val color = TimeColors.forCategory(cat)
+                Surface(
+                    color = if (active) color.copy(alpha = 0.22f) else DSColors.CardElevated,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, if (active) color else DSColors.Border),
+                    modifier = Modifier.clickable { onSelect(if (active) "" else cat.key) },
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(color),
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            cat.shortLabel,
+                            color = if (active) color else DSColors.Muted,
+                            fontSize = 12.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                        )
+                    }
+                }
+            }
+        }
+        if (selectedCat != null && selectedCat.description.isNotBlank()) {
+            Text(
+                "${selectedCat.name}: ${selectedCat.description}",
+                color = TimeColors.forCategory(selectedCat).copy(alpha = 0.9f),
+                fontSize = 11.sp,
+            )
         }
     }
 }
@@ -2071,19 +2521,22 @@ private fun LogCounterDialog(
 }
 
 @Composable
-private fun QuickLogCard(
-    logs: List<DayLogEntry>,
+private fun WeeklyPulseCard(
+    categories: List<TimeCategory>,
     timeSummary: DayTimeSummary,
     weekSummary: DayTimeSummary,
     activeTimer: ActiveTimer?,
-    timezone: String,
-    onAdd: () -> Unit,
-    onEdit: (DayLogEntry) -> Unit,
-    onDelete: (DayLogEntry) -> Unit,
+    selectedCategoryKey: String?,
+    tasks: List<TaskItem>,
+    counters: List<CounterItem>,
+    onSelectCategory: (String) -> Unit,
+    onEditCategory: (TimeCategory) -> Unit,
+    onAddLog: () -> Unit,
     onStartTimer: (String) -> Unit,
     onStopTimer: (Boolean) -> Unit,
     onOpenGraphs: () -> Unit,
 ) {
+    var showTimerPicker by remember { mutableStateOf(false) }
     val awakeMin = 16 * 60
     val gapMin = (awakeMin - timeSummary.loggedMin).coerceAtLeast(0)
     val effWeekTarget = weekSummary.targetMin
@@ -2095,140 +2548,137 @@ private fun QuickLogCard(
         weekProdPct >= 55 -> DSColors.Amber
         else -> DSColors.Accent
     }
+    val selectedCat = TimeCategory.find(categories, selectedCategoryKey)
+
     Card(
         colors = CardDefaults.cardColors(containerColor = DSColors.Card),
         shape = RoundedCornerShape(18.dp),
         border = BorderStroke(1.dp, DSColors.Border),
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(9.dp),
         ) {
+            // Top headline: 7d Productive vs Task-Derived Target + Actions
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            if (effWeekTarget > 0) {
+                                "${DayShiftJson.formatDurationOrZero(weekSummary.productiveMin)} / ${DayShiftJson.formatDuration(effWeekTarget)}"
+                            } else {
+                                DayShiftJson.formatDurationOrZero(weekSummary.productiveMin)
+                            },
+                            color = DSColors.Text,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        if (effWeekTarget > 0) {
+                            Surface(
+                                color = weekProdColor.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(6.dp),
+                            ) {
+                                Text(
+                                    "$weekProdPct%",
+                                    color = weekProdColor,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
                     Text(
-                        "Activity Log",
-                        color = DSColors.Text,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        "Today ${DayShiftJson.formatDurationOrZero(timeSummary.loggedMin)} · Gap ${DayShiftJson.formatDurationOrZero(gapMin)} (16h)",
+                        "7d Productive · Today ${DayShiftJson.formatDurationOrZero(timeSummary.loggedMin)} (gap ${DayShiftJson.formatDurationOrZero(gapMin)})",
                         color = DSColors.Muted,
                         fontSize = 11.sp,
                     )
                 }
                 Surface(
-                    color = DSColors.Accent.copy(alpha = 0.16f),
+                    color = DSColors.CardElevated,
                     shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, DSColors.Border),
                     modifier = Modifier.clickable(onClick = onOpenGraphs),
                 ) {
                     Text(
-                        "Graphs ›",
+                        "Graphs",
                         color = DSColors.Accent,
-                        fontSize = 12.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
                     )
                 }
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(5.dp))
                 Surface(
-                    color = DSColors.Sleep.copy(alpha = 0.16f),
+                    color = DSColors.Sleep.copy(alpha = 0.18f),
                     shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.clickable(onClick = onAdd),
+                    modifier = Modifier.clickable(onClick = onAddLog),
                 ) {
                     Text(
                         "+ Log",
                         color = DSColors.Sleep,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
                     )
                 }
             }
 
-            // Today's stacked bar (Productive + Personal + Leisure vs Unlogged Gap)
-            StackedDayProgressBar(summary = timeSummary, baselineMin = awakeMin)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                BucketMicroStat("Prod", timeSummary.productiveMin, TimeColors.Productive)
-                BucketMicroStat("Leisure", timeSummary.leisureMin, TimeColors.Leisure)
-                BucketMicroStat("Personal", timeSummary.personalMin, TimeColors.Personal)
+            if (effWeekTarget > 0) {
+                LinearProgressIndicator(
+                    progress = { weekProdFrac },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp)),
+                    color = weekProdColor,
+                    trackColor = TimeColors.Unlogged,
+                )
+            } else {
+                StackedDayProgressBar(summary = timeSummary, baselineMin = awakeMin)
             }
 
-            // Rolling 7-day Productive vs Target + compact 6-category 7d totals
-            Surface(
-                color = DSColors.CardElevated.copy(alpha = 0.65f),
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, DSColors.Border),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(onClick = onOpenGraphs),
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
+            // Interactive color-coded Category Progress Tiles (tap to inspect meaning & filter tasks)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                categories.chunked(3).forEach { rowCats ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text(
-                            "7d Productive",
-                            color = DSColors.Muted,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            if (effWeekTarget > 0) {
-                                "${DayShiftJson.formatDurationOrZero(weekSummary.productiveMin)} / ${DayShiftJson.formatDuration(effWeekTarget)} ($weekProdPct%)"
-                            } else {
-                                DayShiftJson.formatDurationOrZero(weekSummary.productiveMin)
-                            },
-                            color = weekProdColor,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                    if (effWeekTarget > 0) {
-                        LinearProgressIndicator(
-                            progress = { weekProdFrac },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(5.dp)
-                                .clip(RoundedCornerShape(3.dp)),
-                            color = weekProdColor,
-                            trackColor = TimeColors.Unlogged,
-                        )
-                    }
-                    ActivityCategory.entries.chunked(3).forEach { rowCats ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            rowCats.forEach { cat ->
-                                val c = TimeColors.forCategory(cat)
-                                val mins = weekSummary.minutesFor(cat)
-                                val tgt = weekSummary.targetFor(cat)
-                                Column(modifier = Modifier.weight(1f)) {
+                        rowCats.forEach { cat ->
+                            val c = TimeColors.forCategory(cat)
+                            val mins = weekSummary.minutesFor(cat.key)
+                            val tgt = weekSummary.targetFor(cat.key)
+                            val selected = selectedCategoryKey.equals(cat.key, ignoreCase = true)
+                            val frac = if (tgt > 0) (mins.toFloat() / tgt.toFloat()).coerceIn(0f, 1f) else 0f
+                            Surface(
+                                color = if (selected) c.copy(alpha = 0.22f) else c.copy(alpha = 0.08f),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(if (selected) 1.5.dp else 1.dp, if (selected) c else c.copy(alpha = 0.28f)),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable { onSelectCategory(cat.key) },
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Box(
                                             modifier = Modifier
-                                                .size(6.dp)
+                                                .size(7.dp)
                                                 .clip(CircleShape)
                                                 .background(c),
                                         )
                                         Spacer(Modifier.width(4.dp))
                                         Text(
                                             cat.shortLabel,
-                                            color = DSColors.Muted,
-                                            fontSize = 10.sp,
+                                            color = if (selected) DSColors.Text else c,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
@@ -2239,93 +2689,253 @@ private fun QuickLogCard(
                                         } else {
                                             DayShiftJson.formatDurationOrZero(mins)
                                         },
-                                        color = if (mins > 0) DSColors.Text else DSColors.Muted.copy(alpha = 0.6f),
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (mins > 0) DSColors.Text else DSColors.Muted.copy(alpha = 0.7f),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                    if (tgt > 0) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(3.dp)
+                                                .clip(RoundedCornerShape(2.dp))
+                                                .background(TimeColors.Unlogged),
+                                        ) {
+                                            if (frac > 0f) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth(frac)
+                                                        .fillMaxHeight()
+                                                        .clip(RoundedCornerShape(2.dp))
+                                                        .background(c),
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
+                        }
+                        repeat(3 - rowCats.size) {
+                            Spacer(Modifier.weight(1f))
                         }
                     }
                 }
             }
 
-            // Optional 1-tap live timer (stops directly into Activity Log)
-            if (activeTimer != null) {
-                LiveTimerBanner(
-                    timer = activeTimer,
-                    onStop = { onStopTimer(false) },
-                    onDiscard = { onStopTimer(true) },
-                )
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("Timer:", color = DSColors.Muted, fontSize = 11.sp)
-                ActivityCategory.entries.forEach { cat ->
-                    val running = activeTimer?.category == cat.key
-                    val c = TimeColors.forCategory(cat)
-                    Surface(
-                        color = if (running) c.copy(alpha = 0.24f) else DSColors.CardElevated,
-                        shape = RoundedCornerShape(7.dp),
-                        border = BorderStroke(1.dp, if (running) c else DSColors.Border),
-                        modifier = Modifier.clickable {
-                            if (running) onStopTimer(false) else onStartTimer(cat.key)
-                        },
+            // Selected Category Info Banner: shows what the category means, bucket, linked items & quick edit
+            if (selectedCat != null) {
+                val sc = TimeColors.forCategory(selectedCat)
+                val linkedTasks = tasks.count { it.timeCategory.equals(selectedCat.key, ignoreCase = true) }
+                val linkedCounters = counters.count { it.timeCategory.equals(selectedCat.key, ignoreCase = true) }
+                val bucketLabel = when (selectedCat.bucket) {
+                    "productive" -> "Productive"
+                    "personal" -> "Personal (non-prod)"
+                    else -> "Leisure"
+                }
+                Surface(
+                    color = sc.copy(alpha = 0.12f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, sc.copy(alpha = 0.45f)),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                selectedCat.name,
+                                color = sc,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                "· $bucketLabel",
+                                color = DSColors.Muted,
+                                fontSize = 11.sp,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                "Edit",
+                                color = sc,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clickable { onEditCategory(selectedCat) }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                            Text(
+                                "All",
+                                color = DSColors.Text,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clickable { onSelectCategory(selectedCat.key) }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                            )
+                        }
+                        if (selectedCat.description.isNotBlank()) {
+                            Text(
+                                selectedCat.description,
+                                color = DSColors.Text.copy(alpha = 0.9f),
+                                fontSize = 11.sp,
+                            )
+                        }
                         Text(
-                            if (running) "■ ${cat.shortLabel}" else "▶ ${cat.shortLabel}",
-                            color = if (running) c else DSColors.Muted,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            "Filtering today: $linkedTasks task${if (linkedTasks == 1) "" else "s"}" +
+                                if (linkedCounters > 0) " · $linkedCounters counter${if (linkedCounters == 1) "" else "s"}" else "",
+                            color = DSColors.Muted,
+                            fontSize = 10.sp,
                         )
                     }
                 }
             }
 
-            if (logs.isEmpty()) {
-                Text(
-                    "Log activities with minutes & category — graphs update automatically alongside Work counter & timed tasks.",
-                    color = DSColors.Muted,
-                    fontSize = 11.sp,
+            // Live timer banner (if running) or quiet collapsible timer toggle
+            if (activeTimer != null) {
+                LiveTimerBanner(
+                    timer = activeTimer,
+                    categories = categories,
+                    onStop = { onStopTimer(false) },
+                    onDiscard = { onStopTimer(true) },
                 )
             } else {
-                Column {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        if (showTimerPicker) "▾ Start live timer" else "▸ Start live timer",
+                        color = DSColors.Muted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clickable { showTimerPicker = !showTimerPicker }
+                            .padding(vertical = 2.dp),
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        "Tap a category to see meaning & filter",
+                        color = DSColors.Muted.copy(alpha = 0.65f),
+                        fontSize = 10.sp,
+                    )
+                }
+                if (showTimerPicker) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        categories.forEach { cat ->
+                            val c = TimeColors.forCategory(cat)
+                            Surface(
+                                color = c.copy(alpha = 0.12f),
+                                shape = RoundedCornerShape(7.dp),
+                                border = BorderStroke(1.dp, c.copy(alpha = 0.4f)),
+                                modifier = Modifier.clickable {
+                                    onStartTimer(cat.key)
+                                    showTimerPicker = false
+                                },
+                            ) {
+                                Text(
+                                    "▶ ${cat.shortLabel}",
+                                    color = c,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DayLogsCard(
+    logs: List<DayLogEntry>,
+    categories: List<TimeCategory>,
+    timezone: String,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    onAdd: () -> Unit,
+    onEdit: (DayLogEntry) -> Unit,
+    onDelete: (DayLogEntry) -> Unit,
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = DSColors.Card),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, DSColors.Border),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggleExpanded),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "${if (expanded) "▾" else "▸"}  Today's Log (${logs.size})",
+                    color = DSColors.Text,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                )
+                Surface(
+                    color = DSColors.Sleep.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(7.dp),
+                    modifier = Modifier.clickable(onClick = onAdd),
+                ) {
+                    Text(
+                        "+ Log",
+                        color = DSColors.Sleep,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                    )
+                }
+            }
+
+            if (expanded) {
+                Spacer(Modifier.height(6.dp))
+                if (logs.isEmpty()) {
+                    Text(
+                        "No activity notes logged today.",
+                        color = DSColors.Muted,
+                        fontSize = 12.sp,
+                    )
+                } else {
                     logs.reversed().forEachIndexed { idx, entry ->
                         if (idx > 0) HorizontalDivider(color = DSColors.Border.copy(alpha = 0.6f))
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable { onEdit(entry) }
-                                .padding(vertical = 8.dp),
+                                .padding(vertical = 7.dp),
                             verticalAlignment = Alignment.Top,
                         ) {
                             val timeStr = DayShiftJson.formatLocalTime(entry.loggedAt, timezone)
                             Text(
                                 timeStr,
                                 color = DSColors.Muted,
-                                fontSize = 12.sp,
+                                fontSize = 11.sp,
                                 modifier = Modifier
-                                    .width(44.dp)
+                                    .width(42.dp)
                                     .padding(top = 1.dp),
                             )
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    entry.text,
-                                    color = DSColors.Text,
-                                    fontSize = 14.sp,
-                                )
+                                Text(entry.text, color = DSColors.Text, fontSize = 13.sp)
                                 if (entry.category.isNotBlank() || entry.tag.isNotBlank() || entry.durationMin > 0) {
-                                    Spacer(Modifier.height(4.dp))
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        val catObj = ActivityCategory.of(entry.category)
+                                    Spacer(Modifier.height(3.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        val catObj = TimeCategory.find(categories, entry.category)
                                         if (catObj != null) {
                                             val cc = TimeColors.forCategory(catObj)
                                             Surface(
@@ -2335,39 +2945,22 @@ private fun QuickLogCard(
                                                 Text(
                                                     catObj.shortLabel,
                                                     color = cc,
-                                                    fontSize = 11.sp,
+                                                    fontSize = 10.sp,
                                                     fontWeight = FontWeight.SemiBold,
-                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                                 )
                                             }
                                         }
                                         if (entry.tag.isNotBlank()) {
-                                            Surface(
-                                                color = DSColors.Sleep.copy(alpha = 0.16f),
-                                                shape = RoundedCornerShape(6.dp),
-                                            ) {
-                                                Text(
-                                                    "#${entry.tag}",
-                                                    color = DSColors.Sleep,
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                                                )
-                                            }
+                                            Text("#${entry.tag}", color = DSColors.Sleep, fontSize = 11.sp)
                                         }
                                         if (entry.durationMin > 0) {
-                                            Surface(
-                                                color = DSColors.CardElevated,
-                                                shape = RoundedCornerShape(6.dp),
-                                            ) {
-                                                Text(
-                                                    DayShiftJson.formatDuration(entry.durationMin),
-                                                    color = DSColors.Amber,
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                                                )
-                                            }
+                                            Text(
+                                                DayShiftJson.formatDuration(entry.durationMin),
+                                                color = DSColors.Amber,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
                                         }
                                     }
                                 }
@@ -2376,10 +2969,10 @@ private fun QuickLogCard(
                             Text(
                                 "×",
                                 color = DSColors.Muted,
-                                fontSize = 16.sp,
+                                fontSize = 15.sp,
                                 modifier = Modifier
                                     .clickable { onDelete(entry) }
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    .padding(horizontal = 5.dp, vertical = 2.dp),
                             )
                         }
                     }
@@ -2392,6 +2985,7 @@ private fun QuickLogCard(
 @Composable
 private fun QuickLogDialog(
     existing: DayLogEntry?,
+    categories: List<TimeCategory>,
     onDismiss: () -> Unit,
     onSave: (text: String, tag: String, category: String, durationMin: Int) -> Unit,
     onDelete: (() -> Unit)?,
@@ -2424,7 +3018,7 @@ private fun QuickLogDialog(
             ) {
                 Text("Category (counts automatically in Time Graphs)", color = DSColors.Muted, fontSize = 11.sp)
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ActivityCategory.entries.chunked(3).forEach { rowCats ->
+                    categories.chunked(3).forEach { rowCats ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2446,15 +3040,21 @@ private fun QuickLogDialog(
                                         fontSize = 12.sp,
                                         fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
                                         maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                                     )
                                 }
                             }
+                            repeat(3 - rowCats.size) {
+                                Spacer(Modifier.weight(1f))
+                            }
                         }
                     }
                 }
-                ActivityCategory.of(category)?.let { cat ->
-                    Text(cat.examples, color = DSColors.Muted, fontSize = 11.sp)
+                TimeCategory.find(categories, category)?.let { cat ->
+                    if (cat.description.isNotBlank()) {
+                        Text("${cat.name}: ${cat.description}", color = TimeColors.forCategory(cat), fontSize = 11.sp)
+                    }
                 }
                 OutlinedTextField(
                     value = text,
@@ -2681,7 +3281,10 @@ private fun BackfillDateDialog(
 @Composable
 private fun SettingsScreen(
     vm: MainViewModel,
+    categories: List<TimeCategory>,
     canClose: Boolean,
+    onAddCategory: () -> Unit,
+    onEditCategory: (TimeCategory) -> Unit,
     onClose: () -> Unit,
 ) {
     val currentSettings = vm.snapshot?.settings
@@ -2790,6 +3393,89 @@ private fun SettingsScreen(
                     shape = RoundedCornerShape(16.dp),
                     border = BorderStroke(1.dp, DSColors.Border),
                 ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Activity categories", color = DSColors.Text, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                                Text(
+                                    "Colors task cards & controls Productive / Personal / Leisure rollups",
+                                    color = DSColors.Muted,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            Surface(
+                                color = DSColors.Accent.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.clickable(onClick = onAddCategory),
+                            ) {
+                                Text(
+                                    "+ Add",
+                                    color = DSColors.Accent,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                        categories.forEachIndexed { idx, cat ->
+                            if (idx > 0) HorizontalDivider(color = DSColors.Border.copy(alpha = 0.6f))
+                            val c = TimeColors.forCategory(cat)
+                            val bucketText = when (cat.bucket) {
+                                "productive" -> "Productive"
+                                "personal" -> "Personal"
+                                else -> "Leisure"
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onEditCategory(cat) }
+                                    .padding(vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(14.dp)
+                                        .clip(CircleShape)
+                                        .background(c),
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(cat.name, color = DSColors.Text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                        Surface(
+                                            color = c.copy(alpha = 0.14f),
+                                            shape = RoundedCornerShape(5.dp),
+                                        ) {
+                                            Text(
+                                                bucketText,
+                                                color = c,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                            )
+                                        }
+                                    }
+                                    if (cat.description.isNotBlank()) {
+                                        Text(
+                                            cat.description,
+                                            color = DSColors.Muted,
+                                            fontSize = 11.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                Text("Edit ›", color = DSColors.Muted, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = DSColors.Card),
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, DSColors.Border),
+                ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("Day cycle", color = DSColors.Text, fontWeight = FontWeight.Bold, fontSize = 16.sp)
 
@@ -2877,4 +3563,120 @@ private fun SettingsScreen(
             }
         }
     }
+}
+
+@Composable
+private fun CategoryEditorDialog(
+    existing: TimeCategory?,
+    canDelete: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (name: String, shortLabel: String, description: String, colorHex: String, bucket: String) -> Unit,
+    onDelete: (() -> Unit)?,
+) {
+    var name by remember(existing) { mutableStateOf(existing?.name ?: "") }
+    var shortLabel by remember(existing) { mutableStateOf(existing?.shortLabel ?: "") }
+    var description by remember(existing) { mutableStateOf(existing?.description ?: "") }
+    var colorHex by remember(existing) { mutableStateOf(existing?.colorHex ?: TimeColors.Palette.first()) }
+    var bucket by remember(existing) { mutableStateOf(existing?.bucket ?: "productive") }
+    val validHex = Regex("^#[0-9A-Fa-f]{6}$").matches(colorHex.trim())
+    val canSave = name.isNotBlank() && validHex
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = DSColors.Card,
+        title = {
+            Text(
+                if (existing == null) "New Category" else "Edit Category",
+                color = DSColors.Text,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Name") },
+                    placeholder = { Text("e.g. Illustration, Health, Study") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = shortLabel,
+                    onValueChange = { shortLabel = it },
+                    label = { Text("Short label (chips & cards)") },
+                    placeholder = { Text("e.g. Art, Dev, Maint") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = description,
+                    onValueChange = { description = it },
+                    label = { Text("What counts here (examples)") },
+                    placeholder = { Text("e.g. Exercise, stretching, IPL") },
+                    minLines = 2,
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text("Counts toward", color = DSColors.Muted, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TogglePill("Productive", bucket == "productive", TimeColors.Productive, { bucket = "productive" }, Modifier.weight(1f))
+                    TogglePill("Personal", bucket == "personal", TimeColors.Personal, { bucket = "personal" }, Modifier.weight(1f))
+                    TogglePill("Leisure", bucket == "leisure", TimeColors.Leisure, { bucket = "leisure" }, Modifier.weight(1f))
+                }
+                Text("Color", color = DSColors.Muted, fontSize = 12.sp)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TimeColors.Palette.chunked(6).forEach { rowHexes ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            rowHexes.forEach { hex ->
+                                val c = TimeColors.parseHex(hex)
+                                val active = colorHex.equals(hex, ignoreCase = true)
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                        .background(c)
+                                        .border(
+                                            width = if (active) 3.dp else 1.dp,
+                                            color = if (active) DSColors.Text else Color.Transparent,
+                                            shape = CircleShape,
+                                        )
+                                        .clickable { colorHex = hex },
+                                )
+                            }
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = colorHex,
+                    onValueChange = { colorHex = it },
+                    label = { Text("Hex color (#RRGGBB)") },
+                    singleLine = true,
+                    isError = !validHex,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (canDelete && onDelete != null) {
+                    TextButton(onClick = onDelete) {
+                        Text("Delete category", color = DSColors.Red, fontSize = 13.sp)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(name, shortLabel, description, colorHex, bucket) },
+                enabled = canSave,
+            ) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel", color = DSColors.Muted) }
+        },
+    )
 }

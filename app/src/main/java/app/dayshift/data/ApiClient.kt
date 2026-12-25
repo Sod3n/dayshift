@@ -290,6 +290,46 @@ class ApiClient(
         return DayShiftJson.parseScorecard(request("GET", "/api/scorecard$q"))
     }
 
+    // Editable Activity Categories
+    fun createCategory(
+        name: String,
+        shortLabel: String,
+        description: String,
+        colorHex: String,
+        bucket: String,
+    ): TimeCategory {
+        val body = JSONObject().apply {
+            put("name", name)
+            put("short_label", shortLabel)
+            put("description", description)
+            put("color_hex", colorHex)
+            put("bucket", bucket)
+        }
+        return DayShiftJson.parseCategory(JSONObject(request("POST", "/api/categories", body)))
+    }
+
+    fun updateCategory(
+        key: String,
+        name: String,
+        shortLabel: String,
+        description: String,
+        colorHex: String,
+        bucket: String,
+    ): TimeCategory {
+        val body = JSONObject().apply {
+            put("name", name)
+            put("short_label", shortLabel)
+            put("description", description)
+            put("color_hex", colorHex)
+            put("bucket", bucket)
+        }
+        return DayShiftJson.parseCategory(JSONObject(request("PATCH", "/api/categories/$key", body)))
+    }
+
+    fun deleteCategory(key: String) {
+        request("DELETE", "/api/categories/$key")
+    }
+
     fun updateSettings(dayStartHour: Int? = null, timezone: String? = null): AppSettings {
         val body = JSONObject().apply {
             if (dayStartHour != null) put("day_start_hour", dayStartHour)

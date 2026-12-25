@@ -40,25 +40,82 @@ enum class DayPart(val key: String, val label: String) {
     }
 }
 
-/** Activity time categories; the first 4 roll up into "Productive", PERSONAL is tracked separately
- *  (not productive), and LEISURE is tracked separately. */
-enum class ActivityCategory(
+/** User-editable activity time category (stored in DB, returned by /api/today & /api/categories). */
+data class TimeCategory(
     val key: String,
-    val label: String,
-    val shortLabel: String,
-    val isProductive: Boolean,
-    val examples: String,
+    val name: String,
+    val shortLabel: String = name,
+    val description: String = "",
+    val colorHex: String = "#818CF8",
+    val bucket: String = "productive", // "productive", "personal", "leisure"
+    val sortOrder: Int = 0,
 ) {
-    WORK("work", "Work", "Work", true, "Paid programming, reviewing results"),
-    DEVELOPMENT("development", "Development", "Dev", true, "Illustration, MEXT, voice, makeup"),
-    PHYSICAL("physical", "Physical progress", "Physical", true, "Exercise, stretching, IPL"),
-    MAINTENANCE("maintenance", "Maintenance", "Maint", true, "Cleaning, hygiene, household"),
-    PERSONAL("personal", "Personal interests", "Personal", false, "Recreational coding, research"),
-    LEISURE("leisure", "Leisure", "Leisure", false, "Games, manhwa, entertainment");
+    val isProductive: Boolean get() = bucket == "productive"
 
     companion object {
-        fun of(key: String?): ActivityCategory? =
-            entries.firstOrNull { it.key.equals(key?.trim(), ignoreCase = true) }
+        val DEFAULTS: List<TimeCategory> = listOf(
+            TimeCategory("work", "Work", "Work", "Paid programming, reviewing results", "#818CF8", "productive", 0),
+            TimeCategory("development", "Development", "Dev", "Illustration, MEXT, voice, makeup practice", "#34D399", "productive", 10),
+            TimeCategory("physical", "Physical progress", "Physical", "Exercise, stretching, IPL", "#38BDF8", "productive", 20),
+            TimeCategory("maintenance", "Maintenance", "Maint", "Cleaning, hygiene, household responsibilities", "#2DD4BF", "productive", 30),
+            TimeCategory("personal", "Personal interests", "Personal", "Recreational programming, unrelated research", "#FBBF24", "personal", 40),
+            TimeCategory("leisure", "Leisure", "Leisure", "Games, manhwa, entertainment", "#F472B6", "leisure", 50),
+        )
+
+        fun find(categories: List<TimeCategory>, key: String?): TimeCategory? {
+            val k = key?.trim().orEmpty()
+            if (k.isEmpty()) return null
+            return categories.firstOrNull { it.key.equals(k, ignoreCase = true) }
+        }
+    }
+}
+
+/** Actionability tier for Focus view: visually separates what to push on vs what can safely wait. */
+enum class FocusTier(val title: String, val subtitle: String, val defaultFolded: Boolean) {
+    PUSH("Push now", "Behind on 7d target or core priority", false),
+    TODAY("Today", "On-track scheduled items", false),
+    DELAY("Can delay", "Optional, flexible, or 7d target already met", true),
+    DONE("Done", "Completed or marked not done", true),
+}
+
+data class FocusGroup(val tier: FocusTier, val tasks: List<TaskItem>)
+
+fun taskFocusTier(task: TaskItem): FocusTier {
+    if (task.completed || task.skipped) return FocusTier.DONE
+    if (task.isWaiting) return FocusTier.DELAY
+    val ev = task.evaluation
+    if (task.evalMode == "flexible" || task.importance == "optional") return FocusTier.DELAY
+    if (task.evalMode == "weekly_volume" && ev?.status == "good") return FocusTier.DELAY
+    if (ev?.status == "bad" || ev?.status == "warn") return FocusTier.PUSH
+    if (task.importance == "core" || task.priority >= 2) return FocusTier.PUSH
+    return FocusTier.TODAY
+}
+
+fun groupTasksByFocus(tasks: List<TaskItem>): List<FocusGroup> {
+    val statusRank: (TaskItem) -> Int = { t ->
+        when (t.evaluation?.status) {
+            "bad" -> 0
+            "warn" -> 1
+            "good" -> 2
+            else -> 3
+        }
+    }
+    val impRank: (TaskItem) -> Int = { t ->
+        when (t.importance) {
+            "core" -> 0
+            "standard" -> 1
+            else -> 2
+        }
+    }
+    val order = compareBy<TaskItem>(
+        statusRank,
+        impRank,
+        { -it.priority },
+        { it.sortOrder },
+    )
+    return FocusTier.entries.mapNotNull { tier ->
+        val list = tasks.filter { taskFocusTier(it) == tier }
+        if (list.isEmpty()) null else FocusGroup(tier, list.sortedWith(order))
     }
 }
 
@@ -291,8 +348,8 @@ data class TimeBreakdownItem(
 
 data class DayTimeSummary(
     val logicalDate: String = "",
-    val byCategory: Map<String, Int> = ActivityCategory.entries.associate { it.key to 0 },
-    val targetByCategory: Map<String, Int> = ActivityCategory.entries.associate { it.key to 0 },
+    val byCategory: Map<String, Int> = emptyMap(),
+    val targetByCategory: Map<String, Int> = emptyMap(),
     val productiveMin: Int = 0,
     val personalMin: Int = 0,
     val leisureMin: Int = 0,
@@ -300,14 +357,15 @@ data class DayTimeSummary(
     val targetMin: Int = 0,
     val items: List<TimeBreakdownItem> = emptyList(),
 ) {
-    fun minutesFor(cat: ActivityCategory): Int = byCategory[cat.key] ?: 0
-    fun targetFor(cat: ActivityCategory): Int = targetByCategory[cat.key] ?: 0
+    fun minutesFor(key: String): Int = byCategory[key] ?: 0
+    fun targetFor(key: String): Int = targetByCategory[key] ?: 0
 }
 
 data class TimeStatsResponse(
     val currentLogicalDate: String,
     val daysCount: Int,
     val activeTimer: ActiveTimer?,
+    val categories: List<TimeCategory> = TimeCategory.DEFAULTS,
     val totals: DayTimeSummary,
     val days: List<DayTimeSummary>,
 )
@@ -358,6 +416,7 @@ data class DaySnapshot(
     val timeSummary: DayTimeSummary = DayTimeSummary(),
     val timeWeekSummary: DayTimeSummary = DayTimeSummary(),
     val upcomingCount: Int = 0,
+    val categories: List<TimeCategory> = TimeCategory.DEFAULTS,
 ) {
     val pinnedCounters: List<CounterItem> get() = counters.filter { it.pinned }
 }
@@ -513,15 +572,37 @@ object DayShiftJson {
         loggedAt = obj.optString("logged_at", ""),
     )
 
+    fun parseCategory(obj: JSONObject): TimeCategory = TimeCategory(
+        key = obj.optString("key", ""),
+        name = obj.optString("name", obj.optString("key", "")),
+        shortLabel = obj.optString("short_label", "").ifBlank { obj.optString("name", "") },
+        description = obj.optString("description", ""),
+        colorHex = obj.optString("color_hex", "#818CF8"),
+        bucket = obj.optString("bucket", "productive"),
+        sortOrder = obj.optInt("sort_order", 0),
+    )
+
+    fun parseCategories(arr: JSONArray?): List<TimeCategory> {
+        if (arr == null || arr.length() == 0) return TimeCategory.DEFAULTS
+        val list = (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val cat = parseCategory(o)
+            if (cat.key.isBlank()) null else cat
+        }
+        return if (list.isEmpty()) TimeCategory.DEFAULTS else list
+    }
+
     fun parseDayTimeSummary(obj: JSONObject?): DayTimeSummary {
         if (obj == null) return DayTimeSummary()
         val byCatObj = obj.optJSONObject("by_category")
         val byCat = linkedMapOf<String, Int>()
+        byCatObj?.keys()?.forEach { k ->
+            byCat[k] = byCatObj.optInt(k, 0).coerceAtLeast(0)
+        }
         val targetCatObj = obj.optJSONObject("target_by_category")
         val targetByCat = linkedMapOf<String, Int>()
-        ActivityCategory.entries.forEach { c ->
-            byCat[c.key] = byCatObj?.optInt(c.key, 0)?.coerceAtLeast(0) ?: 0
-            targetByCat[c.key] = targetCatObj?.optInt(c.key, 0)?.coerceAtLeast(0) ?: 0
+        targetCatObj?.keys()?.forEach { k ->
+            targetByCat[k] = targetCatObj.optInt(k, 0).coerceAtLeast(0)
         }
         val itemsArr = obj.optJSONArray("items") ?: JSONArray()
         val items = (0 until itemsArr.length()).mapNotNull { i ->
@@ -556,6 +637,7 @@ object DayShiftJson {
             currentLogicalDate = obj.optString("current_logical_date", ""),
             daysCount = obj.optInt("days_count", days.size),
             activeTimer = parseActiveTimer(obj.optJSONObject("active_timer")),
+            categories = parseCategories(obj.optJSONArray("categories")),
             totals = parseDayTimeSummary(obj.optJSONObject("totals")),
             days = days,
         )
@@ -635,6 +717,7 @@ object DayShiftJson {
             isLateNight = obj.optBoolean("is_late_night", false),
             nextResetAt = obj.optString("next_reset_at", ""),
             settings = settings,
+            categories = parseCategories(obj.optJSONArray("categories")),
             counters = counters,
             tasks = tasks,
             logs = logs,
@@ -659,6 +742,21 @@ object DayShiftJson {
         settingsObj.put("day_start_hour", snapshot.settings.dayStartHour)
         settingsObj.put("timezone", snapshot.settings.timezone)
         root.put("settings", settingsObj)
+
+        val catsArr = JSONArray()
+        snapshot.categories.forEach { cat ->
+            catsArr.put(
+                JSONObject()
+                    .put("key", cat.key)
+                    .put("name", cat.name)
+                    .put("short_label", cat.shortLabel)
+                    .put("description", cat.description)
+                    .put("color_hex", cat.colorHex)
+                    .put("bucket", cat.bucket)
+                    .put("sort_order", cat.sortOrder),
+            )
+        }
+        root.put("categories", catsArr)
 
         val countersArr = JSONArray()
         snapshot.counters.forEach { c ->
@@ -803,7 +901,7 @@ object DayShiftJson {
         root.put("time_entries", teArr)
         val ts = snapshot.timeSummary
         val byCatObj = JSONObject()
-        ActivityCategory.entries.forEach { c -> byCatObj.put(c.key, ts.minutesFor(c)) }
+        ts.byCategory.forEach { (k, v) -> byCatObj.put(k, v) }
         val tsItems = JSONArray()
         ts.items.forEach { it ->
             tsItems.put(
@@ -831,10 +929,8 @@ object DayShiftJson {
         val tws = snapshot.timeWeekSummary
         val weekByCatObj = JSONObject()
         val weekTargetByCatObj = JSONObject()
-        ActivityCategory.entries.forEach { c ->
-            weekByCatObj.put(c.key, tws.minutesFor(c))
-            weekTargetByCatObj.put(c.key, tws.targetFor(c))
-        }
+        tws.byCategory.forEach { (k, v) -> weekByCatObj.put(k, v) }
+        tws.targetByCategory.forEach { (k, v) -> weekTargetByCatObj.put(k, v) }
         root.put(
             "time_week_summary",
             JSONObject()
