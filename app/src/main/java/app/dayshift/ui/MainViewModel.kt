@@ -138,6 +138,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         refresh(null)
     }
 
+    fun jumpToDate(dateStr: String) {
+        selectedDate = if (dateStr == snapshot?.currentLogicalDate) null else dateStr
+        refresh(selectedDate)
+    }
+
     // Tasks
     fun toggleTask(task: TaskItem) {
         val snap = snapshot ?: return
@@ -147,11 +152,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (it.id == task.id) {
                     it.copy(
                         completed = newCompleted,
+                        skipped = if (newCompleted) false else it.skipped,
                         durationMin = if (newCompleted) {
                             if (it.durationMin > 0) it.durationMin else it.defaultDurationMin
                         } else {
                             0
                         },
+                        subtasks = if (!newCompleted) it.subtasks.map { s -> s.copy(done = false) } else it.subtasks,
                     )
                 } else {
                     it
@@ -172,6 +179,74 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }.onFailure { err ->
                 errorMessage = err.message ?: "Failed to update task"
                 refresh(selectedDate)
+            }
+        }
+    }
+
+    /** Marks or clears a task as explicitly Skipped / Not Done (✕) on the currently viewed day. */
+    fun skipTask(task: TaskItem, desiredSkipped: Boolean? = null) {
+        val snap = snapshot ?: return
+        val nextSkipped = desiredSkipped ?: !task.skipped
+        val optimistic = snap.copy(
+            tasks = snap.tasks.map {
+                if (it.id == task.id) {
+                    it.copy(
+                        skipped = nextSkipped,
+                        completed = if (nextSkipped) false else it.completed,
+                        durationMin = if (nextSkipped) 0 else it.durationMin,
+                        subtasks = if (nextSkipped) it.subtasks.map { s -> s.copy(done = false) } else it.subtasks,
+                    )
+                } else {
+                    it
+                }
+            }
+        )
+        snapshot = optimistic
+        if (optimistic.isToday) {
+            store.saveTodaySnapshot(optimistic)
+            DayShiftWidgetProvider.refreshWidgets(getApplication())
+        }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { api().skipTask(task.id, date = snap.logicalDate, skipped = nextSkipped) }
+            }
+            res.onSuccess {
+                refresh(selectedDate)
+            }.onFailure { err ->
+                errorMessage = err.message ?: "Failed to update task"
+                refresh(selectedDate)
+            }
+        }
+    }
+
+    /** Backfills a single past day for a recurring task: "done", "skipped", or "open". */
+    fun backfillTaskDay(
+        taskId: String,
+        dateStr: String,
+        targetState: String,
+        onUpdated: (TaskItem) -> Unit = {},
+    ) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val client = api()
+                    when (targetState) {
+                        "done" -> client.toggleTask(taskId, date = dateStr, completed = true)
+                        "skipped" -> client.skipTask(taskId, date = dateStr, skipped = true)
+                        else -> {
+                            client.skipTask(taskId, date = dateStr, skipped = false)
+                            client.toggleTask(taskId, date = dateStr, completed = false)
+                        }
+                    }
+                }
+            }
+            res.onSuccess { updated ->
+                onUpdated(updated)
+                refresh(selectedDate)
+                if (timeStats != null) loadTimeStats(timeStatsDays)
+                if (scorecard != null) loadScorecard()
+            }.onFailure { err ->
+                errorMessage = err.message ?: "Failed to backfill day"
             }
         }
     }

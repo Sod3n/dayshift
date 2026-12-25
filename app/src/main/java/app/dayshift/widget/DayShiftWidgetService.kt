@@ -98,7 +98,7 @@ private class DayShiftTaskListFactory(
                         null
                     }
                     listOf(WidgetRow.Task(t, doneTime)) +
-                        if (t.completed) emptyList() else t.subtasks.map { WidgetRow.Sub(t, it) }
+                        if (t.completed || t.skipped) emptyList() else t.subtasks.map { WidgetRow.Sub(t, it) }
                 }
             }
         }
@@ -250,6 +250,8 @@ private class DayShiftTaskListFactory(
         val rv = RemoteViews(context.packageName, R.layout.widget_task_item)
         val density = context.resources.displayMetrics.density
         val done = sub?.done ?: task.completed
+        val skipped = sub == null && task.skipped
+        val muted = done || skipped
 
         rv.setImageViewResource(
             R.id.widget_item_check,
@@ -258,13 +260,13 @@ private class DayShiftTaskListFactory(
         rv.setTextViewText(R.id.widget_item_title, sub?.title ?: task.title)
         rv.setTextColor(
             R.id.widget_item_title,
-            if (done) 0xFF6B7280.toInt() else if (sub != null) 0xFFC7CCDA.toInt() else 0xFFF3F5FA.toInt(),
+            if (muted) 0xFF6B7280.toInt() else if (sub != null) 0xFFC7CCDA.toInt() else 0xFFF3F5FA.toInt(),
         )
         rv.setFloat(R.id.widget_item_title, "setTextSize", if (sub != null) 12f else 13f)
         rv.setInt(
             R.id.widget_item_title,
             "setPaintFlags",
-            if (done) (Paint.STRIKE_THRU_TEXT_FLAG or Paint.ANTI_ALIAS_FLAG) else Paint.ANTI_ALIAS_FLAG,
+            if (muted) (Paint.STRIKE_THRU_TEXT_FLAG or Paint.ANTI_ALIAS_FLAG) else Paint.ANTI_ALIAS_FLAG,
         )
         val indent = if (sub != null) (27 * density).toInt() else 0
         val vPad = ((if (sub != null) 5 else 7) * density).toInt()
@@ -272,6 +274,7 @@ private class DayShiftTaskListFactory(
 
         val badge = when {
             sub != null -> ""
+            skipped -> "✕"
             task.completed && task.durationMin > 0 -> DayShiftJson.formatDuration(task.durationMin)
             task.completed && doneTime != null -> doneTime
             task.subtasks.isNotEmpty() && !task.completed -> "${task.subtasksDone}/${task.subtasks.size}"

@@ -167,6 +167,11 @@ def main() -> None:
     p_toggle.add_argument("--done", choices=["true", "false"])
     p_toggle.add_argument("--min", dest="duration_min", type=int, help="Optional minutes spent (0..1440; 0 clears)")
 
+    p_skip = sub.add_parser("skip", help="Mark or clear a task as Skipped / Not Done (✕) for a day")
+    p_skip.add_argument("id")
+    p_skip.add_argument("--date")
+    p_skip.add_argument("--skipped", choices=["true", "false"])
+
     p_del = sub.add_parser("del-task", help="Delete a task")
     p_del.add_argument("id")
 
@@ -354,6 +359,13 @@ def main() -> None:
         if args.duration_min is not None:
             body["duration_min"] = args.duration_min
         res = api_call("POST", f"/api/tasks/{args.id}/toggle", body)
+    elif args.cmd == "skip":
+        body = {}
+        if args.date:
+            body["date"] = args.date
+        if args.skipped is not None:
+            body["skipped"] = args.skipped == "true"
+        res = api_call("POST", f"/api/tasks/{args.id}/skip", body)
     elif args.cmd == "del-task":
         res = api_call("DELETE", f"/api/tasks/{args.id}")
     elif args.cmd == "check":

@@ -121,6 +121,14 @@ class ApiClient(
         return DayShiftJson.parseTask(JSONObject(request("POST", "/api/tasks/$id/toggle", body)))
     }
 
+    fun skipTask(id: String, date: String? = null, skipped: Boolean? = null): TaskItem {
+        val body = JSONObject().apply {
+            if (!date.isNullOrBlank()) put("date", date)
+            if (skipped != null) put("skipped", skipped)
+        }
+        return DayShiftJson.parseTask(JSONObject(request("POST", "/api/tasks/$id/skip", body)))
+    }
+
     fun deleteTask(id: String) {
         request("DELETE", "/api/tasks/$id")
     }

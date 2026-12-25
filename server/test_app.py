@@ -78,7 +78,7 @@ class DayShiftApiTests(unittest.TestCase):
         status, body = self._req("GET", "/health", auth=False)
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
-        self.assertEqual(body["api_version"], 11)
+        self.assertEqual(body["api_version"], 12)
 
         status, _ = self._req("GET", "/api/today", auth=False)
         self.assertEqual(status, 401)
@@ -708,6 +708,44 @@ class DayShiftApiTests(unittest.TestCase):
         _, cleared = self._req("POST", f"/api/tasks/{stretch['id']}/toggle", {"duration_min": 0})
         self.assertTrue(cleared["completed"])
         self.assertEqual(cleared["duration_min"], 0)
+
+    def test_skip_task_and_clean_subtask_uncheck(self) -> None:
+        _, task = self._req(
+            "POST",
+            "/api/tasks",
+            {"title": "Butt training", "repeat_rule": "daily", "subtasks": ["Hip thrust", "Step-down"]},
+        )
+        tid = task["id"]
+        # Check both subtasks -> auto-completes parent
+        s1, s2 = task["subtasks"][0]["id"], task["subtasks"][1]["id"]
+        self._req("POST", f"/api/subtasks/{s1}/toggle", {"done": True})
+        _, done_task = self._req("POST", f"/api/subtasks/{s2}/toggle", {"done": True})
+        self.assertTrue(done_task["completed"])
+        self.assertTrue(all(s["done"] for s in done_task["subtasks"]))
+
+        # Unchecking parent task cleanly clears its subtasks too
+        _, unchecked = self._req("POST", f"/api/tasks/{tid}/toggle", {"completed": False})
+        self.assertFalse(unchecked["completed"])
+        self.assertFalse(unchecked["skipped"])
+        self.assertTrue(all(not s["done"] for s in unchecked["subtasks"]))
+
+        # Marking task skipped (not done) on today and a past day
+        _, skipped = self._req("POST", f"/api/tasks/{tid}/skip", {"skipped": True})
+        self.assertTrue(skipped["skipped"])
+        self.assertFalse(skipped["completed"])
+        self.assertTrue(skipped["recent"].endswith("x"))
+
+        # Marking done clears skip
+        _, done_again = self._req("POST", f"/api/tasks/{tid}/toggle", {"completed": True})
+        self.assertTrue(done_again["completed"])
+        self.assertFalse(done_again["skipped"])
+        self.assertTrue(done_again["recent"].endswith("1"))
+
+        # Skipping clears completion and shows 'x' for a past day too
+        _, skipped_past = self._req("POST", f"/api/tasks/{tid}/skip", {"date": "2026-12-15", "skipped": True})
+        self.assertTrue(skipped_past["skipped"])
+        _, unskipped = self._req("POST", f"/api/tasks/{tid}/skip", {"date": "2026-12-15", "skipped": False})
+        self.assertFalse(unskipped["skipped"])
 
 
 if __name__ == "__main__":

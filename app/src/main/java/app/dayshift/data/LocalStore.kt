@@ -112,7 +112,9 @@ class LocalStore(context: Context) {
                     val nextDone = !t.completed
                     t.copy(
                         completed = nextDone,
+                        skipped = if (nextDone) false else t.skipped,
                         durationMin = if (nextDone) (if (t.durationMin > 0) t.durationMin else t.defaultDurationMin) else 0,
+                        subtasks = if (!nextDone) t.subtasks.map { it.copy(done = false) } else t.subtasks,
                     )
                 } else {
                     t

@@ -103,6 +103,7 @@ fun DayShiftRoot(
     var addingLog by remember { mutableStateOf(false) }
     var addingLogDate by remember { mutableStateOf<String?>(null) }
     var editingLog by remember { mutableStateOf<DayLogEntry?>(null) }
+    var showDatePicker by remember { mutableStateOf(false) }
 
     LaunchedEffect(initialQuickAction, vm.snapshot) {
         if (initialQuickAction != null && vm.isConfigured) {
@@ -153,6 +154,7 @@ fun DayShiftRoot(
                 vm = vm,
                 onOpenSettings = { showSettings = true },
                 onOpenGraphs = { showGraphs = true },
+                onOpenDatePicker = { showDatePicker = true },
                 onAddTask = { part ->
                     newTaskPart = part
                     addingTask = true
@@ -185,10 +187,17 @@ fun DayShiftRoot(
         }
 
         editingTask?.let { task ->
+            val refDate = vm.snapshot?.logicalDate ?: vm.snapshot?.currentLogicalDate
             TaskEditorDialog(
                 existing = task,
+                refDate = refDate,
                 defaultRepeatRule = task.repeatRule,
                 defaultTimeOfDay = task.timeOfDay,
+                onBackfillDay = { dateStr, nextState ->
+                    vm.backfillTaskDay(task.id, dateStr, nextState) { updated ->
+                        editingTask = updated
+                    }
+                },
                 onDismiss = { editingTask = null },
                 onSave = { draft ->
                     vm.updateTask(task.id, draft)
@@ -280,6 +289,21 @@ fun DayShiftRoot(
                 },
             )
         }
+
+        if (showDatePicker) {
+            val snap = vm.snapshot
+            val todayStr = snap?.currentLogicalDate ?: java.time.LocalDate.now().toString()
+            val shownStr = snap?.logicalDate ?: todayStr
+            BackfillDateDialog(
+                todayDateStr = todayStr,
+                selectedDateStr = shownStr,
+                onSelectDate = { d ->
+                    vm.jumpToDate(d)
+                    showDatePicker = false
+                },
+                onDismiss = { showDatePicker = false },
+            )
+        }
     }
 }
 
@@ -288,6 +312,7 @@ private fun TodayScreen(
     vm: MainViewModel,
     onOpenSettings: () -> Unit,
     onOpenGraphs: () -> Unit,
+    onOpenDatePicker: () -> Unit,
     onAddTask: (DayPart) -> Unit,
     onEditTask: (TaskItem) -> Unit,
     onLogDuration: (TaskItem) -> Unit,
@@ -330,11 +355,49 @@ private fun TodayScreen(
                     isLoading = vm.isLoading,
                     onPrev = { vm.shiftDate(-1) },
                     onNext = { vm.shiftDate(1) },
-                    onToday = { vm.jumpToToday() },
+                    onPickDate = onOpenDatePicker,
                     onGraphs = onOpenGraphs,
                     onRefresh = { vm.refresh() },
                     onSettings = onOpenSettings,
                 )
+            }
+
+            if (snap != null && !snap.isToday) {
+                item {
+                    Surface(
+                        color = DSColors.Amber.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, DSColors.Amber.copy(alpha = 0.45f)),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "Backfilling ${DayShiftJson.formatLogicalDate(snap.logicalDate)} (${snap.logicalDate})",
+                                color = DSColors.Amber,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Surface(
+                                color = DSColors.Amber,
+                                shape = RoundedCornerShape(7.dp),
+                                modifier = Modifier.clickable { vm.jumpToToday() },
+                            ) {
+                                Text(
+                                    "Today",
+                                    color = DSColors.Bg,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             item {
@@ -523,6 +586,7 @@ private fun TodayScreen(
                             },
                             onAdd = { onAddTask(group.part) },
                             onToggle = { vm.toggleTask(it) },
+                            onSkip = { vm.skipTask(it) },
                             onToggleSubtask = { task, sub -> vm.toggleSubtask(task, sub) },
                             onEdit = onEditTask,
                             onLogDuration = onLogDuration,
@@ -542,7 +606,7 @@ private fun HeaderBar(
     isLoading: Boolean,
     onPrev: () -> Unit,
     onNext: () -> Unit,
-    onToday: () -> Unit,
+    onPickDate: () -> Unit,
     onGraphs: () -> Unit,
     onRefresh: () -> Unit,
     onSettings: () -> Unit,
@@ -556,12 +620,12 @@ private fun HeaderBar(
         Column(
             modifier = Modifier
                 .weight(1f)
-                .clickable(onClick = onToday),
+                .clickable(onClick = onPickDate),
         ) {
-            val title = snapshot?.let { DayShiftJson.formatLogicalDate(it.logicalDate) } ?: "DayShift"
+            val title = snapshot?.let { DayShiftJson.formatLogicalDate(it.logicalDate) + " ▾" } ?: "DayShift"
             Text(
                 text = title,
-                color = DSColors.Text,
+                color = if (snapshot?.isToday == false) DSColors.Amber else DSColors.Text,
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
@@ -570,8 +634,8 @@ private fun HeaderBar(
             val subtitle = when {
                 snapshot == null -> "Custom day cycle"
                 snapshot.isLateNight -> "🌙 Late night · still ${snapshot.logicalDate} until ${snapshot.settings.dayStartHour}:00"
-                snapshot.isToday -> "Day resets at ${snapshot.settings.dayStartHour}:00 AM"
-                else -> "Viewing ${snapshot.logicalDate} · tap to return to today"
+                snapshot.isToday -> "Tap date to backfill · resets ${snapshot.settings.dayStartHour}:00 AM"
+                else -> "Tap date to pick day"
             }
             Text(
                 text = subtitle,
@@ -895,6 +959,7 @@ private fun GroupCard(
     onToggleCollapsed: () -> Unit,
     onAdd: () -> Unit,
     onToggle: (TaskItem) -> Unit,
+    onSkip: (TaskItem) -> Unit,
     onToggleSubtask: (TaskItem, Subtask) -> Unit,
     onEdit: (TaskItem) -> Unit,
     onLogDuration: (TaskItem) -> Unit,
@@ -956,6 +1021,7 @@ private fun GroupCard(
                         waitingLabel = task.availableOn?.takeIf { task.isWaiting }
                             ?.let { DayShiftJson.formatReadyOn(it, snapshot.logicalDate) },
                         onToggle = { onToggle(task) },
+                        onSkip = { onSkip(task) },
                         onToggleSubtask = { onToggleSubtask(task, it) },
                         onEdit = { onEdit(task) },
                         onLogDuration = { onLogDuration(task) },
@@ -973,20 +1039,24 @@ private fun TaskRow(
     doneTime: String?,
     waitingLabel: String?,
     onToggle: () -> Unit,
+    onSkip: () -> Unit,
     onToggleSubtask: (Subtask) -> Unit,
     onEdit: () -> Unit,
     onLogDuration: () -> Unit,
 ) {
     val ringColor = when {
         task.completed -> accentColor
+        task.skipped -> DSColors.Red.copy(alpha = 0.65f)
         task.priority == 3 -> DSColors.Red
         task.priority == 2 -> DSColors.Amber
         task.priority == 1 -> DSColors.Accent
         task.isWaiting -> DSColors.Border
         else -> DSColors.Muted
     }
-    // Subtasks are open while the task is open; a done task folds them (tap the n/m chip to show).
-    var showSubtasks by remember(task.id, task.completed) { mutableStateOf(!task.completed) }
+    // Subtasks are open while the task is open; a done or skipped task folds them.
+    var showSubtasks by remember(task.id, task.completed, task.skipped) {
+        mutableStateOf(!task.completed && !task.skipped)
+    }
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
@@ -999,13 +1069,21 @@ private fun TaskRow(
                 modifier = Modifier
                     .size(26.dp)
                     .clip(CircleShape)
-                    .background(if (task.completed) accentColor else Color.Transparent)
+                    .background(
+                        when {
+                            task.completed -> accentColor
+                            task.skipped -> DSColors.Red.copy(alpha = 0.22f)
+                            else -> Color.Transparent
+                        }
+                    )
                     .border(2.dp, ringColor, CircleShape)
-                    .clickable(onClick = onToggle),
+                    .clickable { if (task.skipped) onSkip() else onToggle() },
                 contentAlignment = Alignment.Center,
             ) {
                 if (task.completed) {
                     Text("✓", color = DSColors.Bg, fontSize = 14.sp, fontWeight = FontWeight.ExtraBold)
+                } else if (task.skipped) {
+                    Text("✕", color = DSColors.Red, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
                 }
             }
 
@@ -1013,9 +1091,9 @@ private fun TaskRow(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = task.title,
-                    color = if (task.completed || task.isWaiting) DSColors.Muted else DSColors.Text,
+                    color = if (task.completed || task.skipped || task.isWaiting) DSColors.Muted else DSColors.Text,
                     fontSize = 15.sp,
-                    textDecoration = if (task.completed) TextDecoration.LineThrough else TextDecoration.None,
+                    textDecoration = if (task.completed || task.skipped) TextDecoration.LineThrough else TextDecoration.None,
                 )
                 if (task.evaluation != null) {
                     Spacer(Modifier.height(2.dp))
@@ -1027,6 +1105,7 @@ private fun TaskRow(
                     null
                 }
                 val statusText = when {
+                    task.skipped -> "✕ Not done"
                     waitingLabel != null -> "⏳ $waitingLabel"
                     durationLabel != null && doneTime != null -> "✓ $durationLabel · ticked $doneTime"
                     durationLabel != null -> "✓ $durationLabel"
@@ -1036,7 +1115,11 @@ private fun TaskRow(
                 if (statusText != null) {
                     Text(
                         text = statusText,
-                        color = if (waitingLabel != null) DSColors.Amber else accentColor,
+                        color = when {
+                            task.skipped -> DSColors.Red.copy(alpha = 0.85f)
+                            waitingLabel != null -> DSColors.Amber
+                            else -> accentColor
+                        },
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
                     )
@@ -1053,6 +1136,23 @@ private fun TaskRow(
                         fontSize = 12.sp,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            if (!task.completed && !task.skipped && !task.isWaiting) {
+                Spacer(Modifier.width(6.dp))
+                Surface(
+                    color = DSColors.CardElevated,
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier.clickable(onClick = onSkip),
+                ) {
+                    Text(
+                        "✕",
+                        color = DSColors.Muted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                     )
                 }
             }
@@ -1156,9 +1256,13 @@ private fun SubtaskRow(subtask: Subtask, accentColor: Color, onToggle: () -> Uni
     }
 }
 
-/** Streak numbers and the last 28 days as squares: done, missed, not scheduled. */
+/** Streak numbers and interactive 28-day backfill grid: tap any day to cycle Done / Not done / Clear. */
 @Composable
-private fun TaskProgress(task: TaskItem) {
+private fun TaskProgress(
+    task: TaskItem,
+    refDateStr: String?,
+    onBackfillDay: ((dateStr: String, nextState: String) -> Unit)? = null,
+) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             StatPill("🔥 Streak", task.streak.toString(), Modifier.weight(1f))
@@ -1215,27 +1319,83 @@ private fun TaskProgress(task: TaskItem) {
             )
         }
         if (task.recent.isNotEmpty()) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                task.recent.forEach { c ->
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .aspectRatio(1f)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(
-                                when (c) {
-                                    '1' -> DSColors.Green
-                                    '0' -> DSColors.Red.copy(alpha = 0.55f)
-                                    else -> DSColors.CardElevated
+            val refDate = runCatching { java.time.LocalDate.parse(refDateStr ?: "") }
+                .getOrDefault(java.time.LocalDate.now())
+            val len = task.recent.length
+            val cells = (0 until len).map { idx ->
+                val dayDate = refDate.minusDays((len - 1 - idx).toLong())
+                Triple(dayDate, task.recent[idx], dayDate.toString())
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                cells.chunked(7).forEach { week ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        week.forEach { (dayDate, ch, iso) ->
+                            val bg = when (ch) {
+                                '1' -> DSColors.Green.copy(alpha = 0.25f)
+                                'x' -> DSColors.Amber.copy(alpha = 0.22f)
+                                '0' -> DSColors.Red.copy(alpha = 0.18f)
+                                else -> DSColors.CardElevated
+                            }
+                            val border = when (ch) {
+                                '1' -> DSColors.Green
+                                'x' -> DSColors.Amber
+                                '0' -> DSColors.Red.copy(alpha = 0.5f)
+                                else -> DSColors.Border
+                            }
+                            val fg = when (ch) {
+                                '1' -> DSColors.Green
+                                'x' -> DSColors.Amber
+                                '0' -> DSColors.Red
+                                else -> DSColors.Muted
+                            }
+                            val nextState = when (ch) {
+                                '1' -> "skipped"
+                                'x' -> "open"
+                                else -> "done"
+                            }
+                            Surface(
+                                color = bg,
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(1.dp, border),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .aspectRatio(1f)
+                                    .clickable(enabled = onBackfillDay != null) {
+                                        onBackfillDay?.invoke(iso, nextState)
+                                    },
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center,
+                                ) {
+                                    Text(
+                                        "${dayDate.dayOfMonth}",
+                                        color = fg,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    if (ch == '1' || ch == 'x') {
+                                        Text(
+                                            if (ch == '1') "✓" else "✕",
+                                            color = fg,
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                        )
+                                    }
                                 }
-                            ),
-                    )
+                            }
+                        }
+                    }
                 }
             }
-            Text("Last 28 days", color = DSColors.Muted, fontSize = 11.sp)
+            Text(
+                if (onBackfillDay != null) "Tap any day to backfill: ✓ Done → ✕ Not done → Clear" else "Last 28 days",
+                color = DSColors.Muted,
+                fontSize = 11.sp,
+            )
         }
     }
 }
@@ -1258,6 +1418,8 @@ private fun TaskEditorDialog(
     existing: TaskItem?,
     defaultRepeatRule: String,
     defaultTimeOfDay: String,
+    refDate: String? = null,
+    onBackfillDay: ((dateStr: String, nextState: String) -> Unit)? = null,
     onDismiss: () -> Unit,
     onSave: (TaskDraft) -> Unit,
     onDelete: (() -> Unit)?,
@@ -1295,7 +1457,11 @@ private fun TaskEditorDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (existing != null && existing.isRecurring) {
-                    TaskProgress(existing)
+                    TaskProgress(
+                        task = existing,
+                        refDateStr = refDate,
+                        onBackfillDay = onBackfillDay,
+                    )
                 }
                 OutlinedTextField(
                     value = title,
@@ -2280,6 +2446,132 @@ private fun QuickLogDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel", color = DSColors.Muted) }
+        },
+    )
+}
+
+@Composable
+private fun BackfillDateDialog(
+    todayDateStr: String,
+    selectedDateStr: String,
+    onSelectDate: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val today = runCatching { java.time.LocalDate.parse(todayDateStr) }.getOrDefault(java.time.LocalDate.now())
+    val selected = runCatching { java.time.LocalDate.parse(selectedDateStr) }.getOrDefault(today)
+    // Align a 5-week grid ending on the Sunday of today's week so weekdays line up Mon..Sun
+    val daysToSunday = 7 - today.dayOfWeek.value
+    val gridEnd = today.plusDays(daysToSunday.toLong())
+    val gridStart = gridEnd.minusDays(34) // 5 weeks = 35 days
+    val allDates = (0L..34L).map { gridStart.plusDays(it) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = DSColors.Card,
+        title = { Text("Jump to Date / Backfill", color = DSColors.Text) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(0L to "Today", 1L to "Yesterday", 2L to "2d ago", 3L to "3d ago").forEach { (ago, label) ->
+                        val d = today.minusDays(ago)
+                        val active = d == selected
+                        Surface(
+                            color = if (active) DSColors.Amber.copy(alpha = 0.22f) else DSColors.CardElevated,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, if (active) DSColors.Amber else DSColors.Border),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { onSelectDate(d.toString()) },
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    label,
+                                    color = if (active) DSColors.Amber else DSColors.Text,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Weekday header Mon..Sun
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    listOf("M", "T", "W", "T", "F", "S", "S").forEach { wd ->
+                        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                            Text(wd, color = DSColors.Muted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    allDates.chunked(7).forEach { week ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            week.forEach { d ->
+                                val isFuture = d.isAfter(today.plusDays(1))
+                                val isSelected = d == selected
+                                val isToday = d == today
+                                val bg = when {
+                                    isSelected -> DSColors.Amber.copy(alpha = 0.25f)
+                                    isToday -> DSColors.Accent.copy(alpha = 0.18f)
+                                    isFuture -> Color.Transparent
+                                    else -> DSColors.CardElevated
+                                }
+                                val border = when {
+                                    isSelected -> DSColors.Amber
+                                    isToday -> DSColors.Accent
+                                    isFuture -> DSColors.Border.copy(alpha = 0.3f)
+                                    else -> DSColors.Border
+                                }
+                                Surface(
+                                    color = bg,
+                                    shape = RoundedCornerShape(7.dp),
+                                    border = BorderStroke(1.dp, border),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .aspectRatio(1f)
+                                        .clickable(enabled = !isFuture) { onSelectDate(d.toString()) },
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            "${d.dayOfMonth}",
+                                            color = when {
+                                                isSelected -> DSColors.Amber
+                                                isToday -> DSColors.Accent
+                                                isFuture -> DSColors.Muted.copy(alpha = 0.35f)
+                                                else -> DSColors.Text
+                                            },
+                                            fontSize = 12.sp,
+                                            fontWeight = if (isSelected || isToday) FontWeight.Bold else FontWeight.Normal,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Text(
+                    "Pick any day to log tasks, counters, or Activity Logs for that day.",
+                    color = DSColors.Muted,
+                    fontSize = 11.sp,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close", color = DSColors.Muted) }
         },
     )
 }

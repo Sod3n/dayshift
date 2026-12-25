@@ -68,12 +68,12 @@ data class TaskGroup(val part: DayPart, val tasks: List<TaskItem>) {
     /** Tasks that can be done on the shown day (waiting ones don't count). */
     val activeCount: Int get() = tasks.count { !it.isWaiting }
     /** Nothing left to do in this group: it starts folded. */
-    val allDone: Boolean get() = tasks.none { !it.completed && !it.isWaiting }
+    val allDone: Boolean get() = tasks.none { !it.completed && !it.skipped && !it.isWaiting }
 }
 
 fun groupTasks(tasks: List<TaskItem>): List<TaskGroup> {
     val order = compareBy<TaskItem>(
-        { if (it.completed) 2 else if (it.isWaiting) 1 else 0 },
+        { if (it.skipped) 3 else if (it.completed) 2 else if (it.isWaiting) 1 else 0 },
         { -it.priority },
         { !it.isRecurring },
         { it.sortOrder },
@@ -109,6 +109,7 @@ data class TaskItem(
     val dueDate: String? = null,
     val sortOrder: Int = 0,
     val completed: Boolean = false,
+    val skipped: Boolean = false,
     val completedAt: String? = null,
     /** Optional logged duration (minutes) for this task's completion on the shown day; 0 = not logged. */
     val durationMin: Int = 0,
@@ -132,7 +133,7 @@ data class TaskItem(
     val subtasksDone: Int get() = subtasks.count { it.done }
     val hasLimits: Boolean get() = minGapDays > 0 || maxPerWeek > 0
     /** Not done and not allowed yet on the shown day. */
-    val isWaiting: Boolean get() = !available && !completed
+    val isWaiting: Boolean get() = !available && !completed && !skipped
 
     /** Local mirror of the server rule: checking the last open subtask completes the task,
      *  unchecking one of a fully checked list reopens it. */
@@ -417,6 +418,7 @@ object DayShiftJson {
             dueDate = obj.optString("due_date", "").takeIf { it.isNotEmpty() && !obj.isNull("due_date") },
             sortOrder = obj.optInt("sort_order", 0),
             completed = obj.optBoolean("completed", false),
+            skipped = obj.optBoolean("skipped", false),
             completedAt = obj.optString("completed_at", "").takeIf { it.isNotEmpty() && !obj.isNull("completed_at") },
             durationMin = obj.optInt("duration_min", 0).coerceAtLeast(0),
             defaultDurationMin = obj.optInt("default_duration_min", 0).coerceAtLeast(0),
@@ -718,6 +720,7 @@ object DayShiftJson {
             if (t.dueDate != null) o.put("due_date", t.dueDate)
             o.put("sort_order", t.sortOrder)
             o.put("completed", t.completed)
+            o.put("skipped", t.skipped)
             if (t.completedAt != null) o.put("completed_at", t.completedAt)
             o.put("duration_min", t.durationMin)
             o.put("default_duration_min", t.defaultDurationMin)
