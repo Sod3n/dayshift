@@ -257,6 +257,7 @@ data class DayLogEntry(
     val logicalDate: String,
     val text: String,
     val tag: String = "",
+    val category: String = "",
     val durationMin: Int = 0,
     val loggedAt: String = "",
 )
@@ -481,6 +482,7 @@ object DayShiftJson {
         logicalDate = obj.optString("logical_date", ""),
         text = obj.optString("text", ""),
         tag = obj.optString("tag", ""),
+        category = obj.optString("category", ""),
         durationMin = obj.optInt("duration_min", 0).coerceAtLeast(0),
         loggedAt = obj.optString("logged_at", ""),
     )
@@ -753,6 +755,7 @@ object DayShiftJson {
                     .put("logical_date", l.logicalDate)
                     .put("text", l.text)
                     .put("tag", l.tag)
+                    .put("category", l.category)
                     .put("duration_min", l.durationMin)
                     .put("logged_at", l.loggedAt)
             )

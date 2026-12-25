@@ -396,7 +396,7 @@ fun ActivityTimeCard(
 }
 
 @Composable
-private fun BucketMicroStat(label: String, minutes: Int, color: Color) {
+fun BucketMicroStat(label: String, minutes: Int, color: Color) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(
             modifier = Modifier
@@ -417,7 +417,7 @@ private fun BucketMicroStat(label: String, minutes: Int, color: Color) {
 }
 
 @Composable
-private fun StackedDayProgressBar(summary: DayTimeSummary, baselineMin: Int) {
+fun StackedDayProgressBar(summary: DayTimeSummary, baselineMin: Int) {
     val denom = max(baselineMin, summary.loggedMin).coerceAtLeast(1).toFloat()
     val prodFrac = summary.productiveMin / denom
     val persFrac = summary.personalMin / denom
@@ -778,7 +778,7 @@ fun TimeGraphsScreen(
                             modifier = Modifier.clickable(onClick = onLogTime),
                         ) {
                             Text(
-                                "+ Time",
+                                "+ Log",
                                 color = DSColors.Accent,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,

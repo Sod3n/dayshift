@@ -61,12 +61,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.dayshift.BuildConfig
+import app.dayshift.data.ActiveTimer
 import app.dayshift.data.ActivityCategory
 import app.dayshift.data.CounterEntry
 import app.dayshift.data.CounterItem
 import app.dayshift.data.DayLogEntry
 import app.dayshift.data.DayShiftJson
 import app.dayshift.data.DaySnapshot
+import app.dayshift.data.DayTimeSummary
 import app.dayshift.data.Subtask
 import app.dayshift.data.DayPart
 import app.dayshift.data.TaskGroup
@@ -101,7 +103,6 @@ fun DayShiftRoot(
     var addingLog by remember { mutableStateOf(false) }
     var addingLogDate by remember { mutableStateOf<String?>(null) }
     var editingLog by remember { mutableStateOf<DayLogEntry?>(null) }
-    var logTimeCategory by remember { mutableStateOf<ActivityCategory?>(null) }
 
     LaunchedEffect(initialQuickAction, vm.snapshot) {
         if (initialQuickAction != null && vm.isConfigured) {
@@ -142,14 +143,16 @@ fun DayShiftRoot(
             TimeGraphsScreen(
                 vm = vm,
                 onClose = { showGraphs = false },
-                onLogTime = { logTimeCategory = ActivityCategory.LEISURE },
+                onLogTime = {
+                    addingLogDate = null
+                    addingLog = true
+                },
             )
         } else {
             TodayScreen(
                 vm = vm,
                 onOpenSettings = { showSettings = true },
                 onOpenGraphs = { showGraphs = true },
-                onLogCustomTime = { logTimeCategory = it },
                 onAddTask = { part ->
                     newTaskPart = part
                     addingTask = true
@@ -254,8 +257,8 @@ fun DayShiftRoot(
                     addingLog = false
                     addingLogDate = null
                 },
-                onSave = { text, tag, durationMin ->
-                    vm.addLog(text, tag, durationMin, dateOverride = addingLogDate)
+                onSave = { text, tag, category, durationMin ->
+                    vm.addLog(text, tag, category, durationMin, dateOverride = addingLogDate)
                     addingLog = false
                     addingLogDate = null
                 },
@@ -267,24 +270,13 @@ fun DayShiftRoot(
             QuickLogDialog(
                 existing = entry,
                 onDismiss = { editingLog = null },
-                onSave = { text, tag, durationMin ->
-                    vm.updateLog(entry.id, text, tag, durationMin)
+                onSave = { text, tag, category, durationMin ->
+                    vm.updateLog(entry.id, text, tag, category, durationMin)
                     editingLog = null
                 },
                 onDelete = {
                     vm.deleteLog(entry.id)
                     editingLog = null
-                },
-            )
-        }
-
-        logTimeCategory?.let { initialCat ->
-            LogTimeDialog(
-                initialCategory = initialCat,
-                onDismiss = { logTimeCategory = null },
-                onSave = { cat, mins, note ->
-                    vm.addTimeEntry(cat, mins, note)
-                    logTimeCategory = null
                 },
             )
         }
@@ -296,7 +288,6 @@ private fun TodayScreen(
     vm: MainViewModel,
     onOpenSettings: () -> Unit,
     onOpenGraphs: () -> Unit,
-    onLogCustomTime: (ActivityCategory) -> Unit,
     onAddTask: (DayPart) -> Unit,
     onEditTask: (TaskItem) -> Unit,
     onLogDuration: (TaskItem) -> Unit,
@@ -469,27 +460,18 @@ private fun TodayScreen(
                     }
                 }
 
-                item(key = "activity_time_card") {
-                    ActivityTimeCard(
-                        summary = snap.timeSummary,
-                        activeTimer = snap.activeTimer,
-                        timezone = snap.settings.timezone,
-                        onQuickAdd = { cat, mins -> vm.addTimeEntry(cat, mins) },
-                        onOpenCustomLog = onLogCustomTime,
-                        onStartTimer = { cat -> vm.startTimer(cat) },
-                        onStopTimer = { discard -> vm.stopTimer(discard) },
-                        onDeleteEntry = { id -> vm.deleteTimeEntry(id) },
-                        onOpenGraphs = onOpenGraphs,
-                    )
-                }
-
                 item(key = "quick_log_card") {
                     QuickLogCard(
                         logs = snap.logs,
+                        timeSummary = snap.timeSummary,
+                        activeTimer = snap.activeTimer,
                         timezone = snap.settings.timezone,
                         onAdd = onAddLog,
                         onEdit = onEditLog,
                         onDelete = { vm.deleteLog(it.id) },
+                        onStartTimer = { cat -> vm.startTimer(cat) },
+                        onStopTimer = { discard -> vm.stopTimer(discard) },
+                        onOpenGraphs = onOpenGraphs,
                     )
                 }
 
@@ -1884,37 +1866,58 @@ private fun LogCounterDialog(
 @Composable
 private fun QuickLogCard(
     logs: List<DayLogEntry>,
+    timeSummary: DayTimeSummary,
+    activeTimer: ActiveTimer?,
     timezone: String,
     onAdd: () -> Unit,
     onEdit: (DayLogEntry) -> Unit,
     onDelete: (DayLogEntry) -> Unit,
+    onStartTimer: (String) -> Unit,
+    onStopTimer: (Boolean) -> Unit,
+    onOpenGraphs: () -> Unit,
 ) {
+    val awakeMin = 16 * 60
+    val gapMin = (awakeMin - timeSummary.loggedMin).coerceAtLeast(0)
     Card(
         colors = CardDefaults.cardColors(containerColor = DSColors.Card),
         shape = RoundedCornerShape(18.dp),
         border = BorderStroke(1.dp, DSColors.Border),
     ) {
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+        Column(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    "Quick Log",
-                    color = DSColors.Text,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.weight(1f),
-                )
-                if (logs.isNotEmpty()) {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        "${logs.size}",
-                        color = DSColors.Sleep,
+                        "Activity Log",
+                        color = DSColors.Text,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        "Logged ${DayShiftJson.formatDurationOrZero(timeSummary.loggedMin)} · Gap ${DayShiftJson.formatDurationOrZero(gapMin)} (16h)",
+                        color = DSColors.Muted,
+                        fontSize = 11.sp,
+                    )
+                }
+                Surface(
+                    color = DSColors.Accent.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.clickable(onClick = onOpenGraphs),
+                ) {
+                    Text(
+                        "Graphs ›",
+                        color = DSColors.Accent,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
                     )
-                    Spacer(Modifier.width(10.dp))
                 }
+                Spacer(Modifier.width(6.dp))
                 Surface(
                     color = DSColors.Sleep.copy(alpha = 0.16f),
                     shape = RoundedCornerShape(8.dp),
@@ -1930,82 +1933,147 @@ private fun QuickLogCard(
                 }
             }
 
+            // Automatic day time progress bar (calculated from Quick Logs + Work counter + timed tasks)
+            StackedDayProgressBar(summary = timeSummary, baselineMin = awakeMin)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                BucketMicroStat("Prod", timeSummary.productiveMin, TimeColors.Productive)
+                BucketMicroStat("Leisure", timeSummary.leisureMin, TimeColors.Leisure)
+                BucketMicroStat("Personal", timeSummary.personalMin, TimeColors.Personal)
+            }
+
+            // Optional 1-tap live timer (stops directly into Activity Log)
+            if (activeTimer != null) {
+                LiveTimerBanner(
+                    timer = activeTimer,
+                    onStop = { onStopTimer(false) },
+                    onDiscard = { onStopTimer(true) },
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Timer:", color = DSColors.Muted, fontSize = 11.sp)
+                ActivityCategory.entries.forEach { cat ->
+                    val running = activeTimer?.category == cat.key
+                    val c = TimeColors.forCategory(cat)
+                    Surface(
+                        color = if (running) c.copy(alpha = 0.24f) else DSColors.CardElevated,
+                        shape = RoundedCornerShape(7.dp),
+                        border = BorderStroke(1.dp, if (running) c else DSColors.Border),
+                        modifier = Modifier.clickable {
+                            if (running) onStopTimer(false) else onStartTimer(cat.key)
+                        },
+                    ) {
+                        Text(
+                            if (running) "■ ${cat.shortLabel}" else "▶ ${cat.shortLabel}",
+                            color = if (running) c else DSColors.Muted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+            }
+
             if (logs.isEmpty()) {
-                Spacer(Modifier.height(4.dp))
                 Text(
-                    "Jot arbitrary activities, hobbies, obsessions, or quick notes",
+                    "Log activities with minutes & category — graphs update automatically alongside Work counter & timed tasks.",
                     color = DSColors.Muted,
-                    fontSize = 12.sp,
+                    fontSize = 11.sp,
                 )
             } else {
-                Spacer(Modifier.height(8.dp))
-                logs.reversed().forEachIndexed { idx, entry ->
-                    if (idx > 0) HorizontalDivider(color = DSColors.Border.copy(alpha = 0.6f))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onEdit(entry) }
-                            .padding(vertical = 8.dp),
-                        verticalAlignment = Alignment.Top,
-                    ) {
-                        val timeStr = DayShiftJson.formatLocalTime(entry.loggedAt, timezone)
-                        Text(
-                            timeStr,
-                            color = DSColors.Muted,
-                            fontSize = 12.sp,
+                Column {
+                    logs.reversed().forEachIndexed { idx, entry ->
+                        if (idx > 0) HorizontalDivider(color = DSColors.Border.copy(alpha = 0.6f))
+                        Row(
                             modifier = Modifier
-                                .width(44.dp)
-                                .padding(top = 1.dp),
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
+                                .fillMaxWidth()
+                                .clickable { onEdit(entry) }
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            val timeStr = DayShiftJson.formatLocalTime(entry.loggedAt, timezone)
                             Text(
-                                entry.text,
-                                color = DSColors.Text,
-                                fontSize = 14.sp,
+                                timeStr,
+                                color = DSColors.Muted,
+                                fontSize = 12.sp,
+                                modifier = Modifier
+                                    .width(44.dp)
+                                    .padding(top = 1.dp),
                             )
-                            if (entry.tag.isNotBlank() || entry.durationMin > 0) {
-                                Spacer(Modifier.height(4.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    if (entry.tag.isNotBlank()) {
-                                        Surface(
-                                            color = DSColors.Sleep.copy(alpha = 0.16f),
-                                            shape = RoundedCornerShape(6.dp),
-                                        ) {
-                                            Text(
-                                                "#${entry.tag}",
-                                                color = DSColors.Sleep,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    entry.text,
+                                    color = DSColors.Text,
+                                    fontSize = 14.sp,
+                                )
+                                if (entry.category.isNotBlank() || entry.tag.isNotBlank() || entry.durationMin > 0) {
+                                    Spacer(Modifier.height(4.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        val catObj = ActivityCategory.of(entry.category)
+                                        if (catObj != null) {
+                                            val cc = TimeColors.forCategory(catObj)
+                                            Surface(
+                                                color = cc.copy(alpha = 0.16f),
+                                                shape = RoundedCornerShape(6.dp),
+                                            ) {
+                                                Text(
+                                                    catObj.shortLabel,
+                                                    color = cc,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                                )
+                                            }
                                         }
-                                    }
-                                    if (entry.durationMin > 0) {
-                                        Surface(
-                                            color = DSColors.CardElevated,
-                                            shape = RoundedCornerShape(6.dp),
-                                        ) {
-                                            Text(
-                                                "${entry.durationMin} min",
-                                                color = DSColors.Amber,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                                            )
+                                        if (entry.tag.isNotBlank()) {
+                                            Surface(
+                                                color = DSColors.Sleep.copy(alpha = 0.16f),
+                                                shape = RoundedCornerShape(6.dp),
+                                            ) {
+                                                Text(
+                                                    "#${entry.tag}",
+                                                    color = DSColors.Sleep,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                                )
+                                            }
+                                        }
+                                        if (entry.durationMin > 0) {
+                                            Surface(
+                                                color = DSColors.CardElevated,
+                                                shape = RoundedCornerShape(6.dp),
+                                            ) {
+                                                Text(
+                                                    DayShiftJson.formatDuration(entry.durationMin),
+                                                    color = DSColors.Amber,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                                )
+                                            }
                                         }
                                     }
                                 }
                             }
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                "×",
+                                color = DSColors.Muted,
+                                fontSize = 16.sp,
+                                modifier = Modifier
+                                    .clickable { onDelete(entry) }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
                         }
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            "×",
-                            color = DSColors.Muted,
-                            fontSize = 16.sp,
-                            modifier = Modifier
-                                .clickable { onDelete(entry) }
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
                     }
                 }
             }
@@ -2017,25 +2085,27 @@ private fun QuickLogCard(
 private fun QuickLogDialog(
     existing: DayLogEntry?,
     onDismiss: () -> Unit,
-    onSave: (text: String, tag: String, durationMin: Int) -> Unit,
+    onSave: (text: String, tag: String, category: String, durationMin: Int) -> Unit,
     onDelete: (() -> Unit)?,
 ) {
     var text by remember(existing) { mutableStateOf(existing?.text ?: "") }
     var tag by remember(existing) { mutableStateOf(existing?.tag ?: "") }
+    var category by remember(existing) { mutableStateOf(existing?.category ?: "") }
     var durationText by remember(existing) {
         mutableStateOf(if (existing != null && existing.durationMin > 0) existing.durationMin.toString() else "")
     }
-    val suggestedTags = listOf("hobby", "cosplay", "obsession", "mood", "health")
-    val suggestedMins = listOf(15, 30, 60)
+    val suggestedTags = listOf("obsession", "warmup", "socialization", "cosplay", "mood")
+    val suggestedMins = listOf(15, 30, 60, 120)
     val parsedMin = durationText.trim().toIntOrNull()?.coerceIn(0, 1440) ?: 0
     val durationValid = durationText.isBlank() || (durationText.trim().toIntOrNull()?.let { it in 0..1440 } == true)
+    val canSave = durationValid && (text.isNotBlank() || (category.isNotBlank() && parsedMin > 0))
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = DSColors.Card,
         title = {
             Text(
-                if (existing == null) "Quick Log" else "Edit Log",
+                if (existing == null) "Activity Log" else "Edit Log",
                 color = DSColors.Text,
             )
         },
@@ -2044,20 +2114,88 @@ private fun QuickLogDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                Text("Category (counts automatically in Time Graphs)", color = DSColors.Muted, fontSize = 11.sp)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ActivityCategory.entries.chunked(3).forEach { rowCats ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            rowCats.forEach { cat ->
+                                val active = category.equals(cat.key, ignoreCase = true)
+                                val c = TimeColors.forCategory(cat)
+                                Surface(
+                                    color = if (active) c.copy(alpha = 0.22f) else DSColors.CardElevated,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, if (active) c else DSColors.Border),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clickable { category = if (active) "" else cat.key },
+                                ) {
+                                    Text(
+                                        cat.shortLabel,
+                                        color = if (active) c else DSColors.Muted,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                ActivityCategory.of(category)?.let { cat ->
+                    Text(cat.examples, color = DSColors.Muted, fontSize = 11.sp)
+                }
                 OutlinedTextField(
                     value = text,
                     onValueChange = { text = it },
-                    label = { Text("Activity or note") },
-                    placeholder = { Text("e.g. Cosplay makeup practice, feeling obsessed with...") },
-                    minLines = 2,
-                    maxLines = 5,
+                    label = { Text(if (category.isNotBlank() && parsedMin > 0) "Activity or note (optional)" else "Activity or note") },
+                    placeholder = { Text("e.g. Manhwa, Dota 2, MEXT draft, 3D workflow...") },
+                    minLines = 1,
+                    maxLines = 4,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    OutlinedTextField(
+                        value = durationText,
+                        onValueChange = { durationText = it },
+                        label = { Text("Minutes") },
+                        placeholder = { Text("0") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    suggestedMins.forEach { mins ->
+                        val active = durationText.trim() == mins.toString()
+                        Surface(
+                            color = if (active) DSColors.Amber.copy(alpha = 0.2f) else DSColors.CardElevated,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, if (active) DSColors.Amber else DSColors.Border),
+                            modifier = Modifier.clickable {
+                                durationText = if (active) "" else mins.toString()
+                            },
+                        ) {
+                            Text(
+                                DayShiftJson.formatDuration(mins),
+                                color = if (active) DSColors.Amber else DSColors.Muted,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 7.dp),
+                            )
+                        }
+                    }
+                }
                 OutlinedTextField(
                     value = tag,
                     onValueChange = { tag = it },
                     label = { Text("Tag (optional)") },
-                    placeholder = { Text("e.g. cosplay, obsession, hobby") },
+                    placeholder = { Text("e.g. obsession, warmup, socialization") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -2085,40 +2223,6 @@ private fun QuickLogDialog(
                         }
                     }
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedTextField(
-                        value = durationText,
-                        onValueChange = { durationText = it },
-                        label = { Text("Minutes (optional)") },
-                        placeholder = { Text("0") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                    suggestedMins.forEach { mins ->
-                        val active = durationText.trim() == mins.toString()
-                        Surface(
-                            color = if (active) DSColors.Amber.copy(alpha = 0.2f) else DSColors.CardElevated,
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, if (active) DSColors.Amber else DSColors.Border),
-                            modifier = Modifier.clickable {
-                                durationText = if (active) "" else mins.toString()
-                            },
-                        ) {
-                            Text(
-                                "${mins}m",
-                                color = if (active) DSColors.Amber else DSColors.Muted,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
-                            )
-                        }
-                    }
-                }
                 if (onDelete != null) {
                     TextButton(onClick = onDelete) {
                         Text("Delete log", color = DSColors.Red, fontSize = 13.sp)
@@ -2128,8 +2232,8 @@ private fun QuickLogDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onSave(text, tag, parsedMin) },
-                enabled = text.isNotBlank() && durationValid,
+                onClick = { onSave(text, tag, category, parsedMin) },
+                enabled = canSave,
             ) {
                 Text("Save")
             }

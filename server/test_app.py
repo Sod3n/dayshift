@@ -78,7 +78,7 @@ class DayShiftApiTests(unittest.TestCase):
         status, body = self._req("GET", "/health", auth=False)
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
-        self.assertEqual(body["api_version"], 9)
+        self.assertEqual(body["api_version"], 10)
 
         status, _ = self._req("GET", "/api/today", auth=False)
         self.assertEqual(status, 401)
@@ -526,10 +526,14 @@ class DayShiftApiTests(unittest.TestCase):
         _, leis_e = self._req(
             "POST", "/api/time", {"category": "leisure", "duration_min": 120, "note": "Manhwa", "date": "2026-12-16"}
         )
-        # Quick log with matching category tag also counts
-        _, _ = self._req(
-            "POST", "/api/logs", {"text": "Anime ep", "tag": "leisure", "duration_min": 25, "date": "2026-12-16"}
+        # Quick log with explicit category (keeping tag free for #obsession/#warmup) automatically feeds time stats
+        _, qlog = self._req(
+            "POST",
+            "/api/logs",
+            {"text": "Manhwa", "tag": "warmup", "category": "leisure", "duration_min": 25, "date": "2026-12-16"},
         )
+        self.assertEqual(qlog["category"], "leisure")
+        self.assertEqual(qlog["tag"], "warmup")
 
         # Check today breakdown:
         # Productive = work(90) + dev(45) + physical(35) + maintenance(20) = 190

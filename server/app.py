@@ -43,7 +43,7 @@ MAX_LOG_TEXT_LEN = 2000
 MAX_LOG_TAG_LEN = 40
 MAX_TIME_NOTE_LEN = 200
 RECENT_DAYS = 28
-API_VERSION = 9
+API_VERSION = 10
 # Activity time categories: first 4 count as "productive"; personal is separate (not productive);
 # leisure is tracked separately.
 TIME_CATEGORIES = ("work", "development", "physical", "maintenance", "personal", "leisure")
@@ -305,6 +305,7 @@ class DayShiftStore:
                 logical_date TEXT NOT NULL,
                 text TEXT NOT NULL,
                 tag TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL DEFAULT '',
                 duration_min INTEGER NOT NULL DEFAULT 0,
                 logged_at TEXT NOT NULL
             );
@@ -369,6 +370,9 @@ class DayShiftStore:
         comp_cols = self._table_columns("task_completions")
         if "duration_min" not in comp_cols:
             self._conn.execute("ALTER TABLE task_completions ADD COLUMN duration_min INTEGER NOT NULL DEFAULT 0")
+        log_cols = self._table_columns("day_logs")
+        if "category" not in log_cols:
+            self._conn.execute("ALTER TABLE day_logs ADD COLUMN category TEXT NOT NULL DEFAULT ''")
 
         # Merge the old "before_sleep" section into the single task list, once:
         # renumber sort_order so former before-sleep tasks come after the others.
@@ -1318,6 +1322,7 @@ class DayShiftStore:
             "logical_date": row["logical_date"],
             "text": row["text"],
             "tag": row["tag"],
+            "category": row["category"],
             "duration_min": int(row["duration_min"]),
             "logged_at": row["logged_at"],
         }
@@ -1364,7 +1369,11 @@ class DayShiftStore:
         return [self._serialize_log(r) for r in rows]
 
     def create_log(self, payload: dict[str, Any]) -> dict[str, Any]:
+        category = self._normalize_time_category(payload.get("category"), allow_empty=True)
+        duration_min = self._int_field(payload, "duration_min", 0, 0, 1440)
         text = str(payload.get("text", "")).strip()
+        if not text and category and duration_min > 0:
+            text = category.capitalize()
         if not text:
             raise ValueError("text is required")
         if len(text) > MAX_LOG_TEXT_LEN:
@@ -1372,16 +1381,15 @@ class DayShiftStore:
         tag = str(payload.get("tag", "")).strip()
         if len(tag) > MAX_LOG_TAG_LEN:
             raise ValueError(f"tag must be at most {MAX_LOG_TAG_LEN} characters")
-        duration_min = self._int_field(payload, "duration_min", 0, 0, 1440)
         info = self.current_day_info()
         target_str = validate_date_str(payload.get("date"), "date") or info.logical_date_str
         log_id = uuid.uuid4().hex[:12]
         logged_at = utc_now_iso(self._now())
         with self._lock:
             self._conn.execute(
-                "INSERT INTO day_logs (id, logical_date, text, tag, duration_min, logged_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (log_id, target_str, text, tag, duration_min, logged_at),
+                "INSERT INTO day_logs (id, logical_date, text, tag, category, duration_min, logged_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (log_id, target_str, text, tag, category, duration_min, logged_at),
             )
             self._conn.commit()
             row = self._conn.execute("SELECT * FROM day_logs WHERE id = ?", (log_id,)).fetchone()
@@ -1392,6 +1400,9 @@ class DayShiftStore:
             existing = self._conn.execute("SELECT * FROM day_logs WHERE id = ?", (log_id,)).fetchone()
             if existing is None:
                 return None
+            category = existing["category"]
+            if "category" in payload:
+                category = self._normalize_time_category(payload["category"], allow_empty=True)
             text = existing["text"]
             if "text" in payload:
                 text = str(payload["text"]).strip()
@@ -1409,8 +1420,8 @@ class DayShiftStore:
             if "date" in payload:
                 logical_date = validate_date_str(payload["date"], "date") or logical_date
             self._conn.execute(
-                "UPDATE day_logs SET text = ?, tag = ?, duration_min = ?, logical_date = ? WHERE id = ?",
-                (text, tag, duration_min, logical_date, log_id),
+                "UPDATE day_logs SET text = ?, tag = ?, category = ?, duration_min = ?, logical_date = ? WHERE id = ?",
+                (text, tag, category, duration_min, logical_date, log_id),
             )
             self._conn.commit()
             row = self._conn.execute("SELECT * FROM day_logs WHERE id = ?", (log_id,)).fetchone()
@@ -1490,16 +1501,17 @@ class DayShiftStore:
             return None
         duration_min = max(1, min(1440, int(round(elapsed_sec / 60.0))))
         note = str(note_override if note_override is not None else running.get("note", "")).strip()[:MAX_TIME_NOTE_LEN]
+        text = note or running["category"].capitalize()
         info = self.current_day_info()
-        entry_id = uuid.uuid4().hex[:12]
+        log_id = uuid.uuid4().hex[:12]
         logged_at = utc_now_iso(now)
         self._conn.execute(
-            "INSERT INTO time_entries (id, logical_date, category, duration_min, note, logged_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (entry_id, info.logical_date_str, running["category"], duration_min, note, logged_at),
+            "INSERT INTO day_logs (id, logical_date, text, tag, category, duration_min, logged_at) "
+            "VALUES (?, ?, ?, '', ?, ?, ?)",
+            (log_id, info.logical_date_str, text, running["category"], duration_min, logged_at),
         )
-        row = self._conn.execute("SELECT * FROM time_entries WHERE id = ?", (entry_id,)).fetchone()
-        return self._serialize_time_entry(row)
+        row = self._conn.execute("SELECT * FROM day_logs WHERE id = ?", (log_id,)).fetchone()
+        return self._serialize_log(row)
 
     def start_timer(self, payload: dict[str, Any]) -> dict[str, Any]:
         category = self._normalize_time_category(payload.get("category"), allow_empty=False)
@@ -1643,8 +1655,8 @@ class DayShiftStore:
                 (start_str, end_str),
             ).fetchall()
             log_rows = self._conn.execute(
-                "SELECT id, logical_date, text, tag, duration_min, logged_at "
-                "FROM day_logs WHERE logical_date BETWEEN ? AND ? AND duration_min > 0 AND tag != '' "
+                "SELECT id, logical_date, text, tag, category, duration_min, logged_at "
+                "FROM day_logs WHERE logical_date BETWEEN ? AND ? AND duration_min > 0 AND (category != '' OR tag != '') "
                 "ORDER BY logged_at ASC, rowid ASC",
                 (start_str, end_str),
             ).fetchall()
@@ -1710,7 +1722,9 @@ class DayShiftStore:
             )
 
         for r in log_rows:
-            cat = TIME_CATEGORY_ALIASES.get(str(r["tag"] or "").strip().lower())
+            cat = TIME_CATEGORY_ALIASES.get(str(r["category"] or "").strip().lower()) or TIME_CATEGORY_ALIASES.get(
+                str(r["tag"] or "").strip().lower()
+            )
             if not cat:
                 continue
             mins = int(r["duration_min"])

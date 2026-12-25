@@ -365,28 +365,40 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // Quick Logs / Daily Notes
-    fun addLog(text: String, tag: String = "", durationMin: Int = 0, dateOverride: String? = null) {
+    fun addLog(
+        text: String,
+        tag: String = "",
+        category: String = "",
+        durationMin: Int = 0,
+        dateOverride: String? = null,
+    ) {
         val cleanText = text.trim()
-        if (cleanText.isBlank()) return
+        val cleanCat = category.trim()
+        val cleanMin = durationMin.coerceAtLeast(0)
+        if (cleanText.isBlank() && (cleanCat.isBlank() || cleanMin <= 0)) return
         val targetDate = dateOverride ?: selectedDate ?: snapshot?.logicalDate
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
-                runCatching { api().createLog(cleanText, tag.trim(), durationMin.coerceAtLeast(0), date = targetDate) }
+                runCatching { api().createLog(cleanText, tag.trim(), cleanCat, cleanMin, date = targetDate) }
             }
-            res.onSuccess { refresh(selectedDate) }
-                .onFailure { err -> errorMessage = err.message ?: "Failed to add log" }
+            res.onSuccess {
+                refresh(selectedDate)
+                if (timeStats != null) loadTimeStats(timeStatsDays)
+            }.onFailure { err -> errorMessage = err.message ?: "Failed to add log" }
         }
     }
 
-    fun updateLog(id: String, text: String, tag: String = "", durationMin: Int = 0) {
+    fun updateLog(id: String, text: String, tag: String = "", category: String = "", durationMin: Int = 0) {
         val cleanText = text.trim()
         if (cleanText.isBlank()) return
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
-                runCatching { api().updateLog(id, cleanText, tag.trim(), durationMin.coerceAtLeast(0)) }
+                runCatching { api().updateLog(id, cleanText, tag.trim(), category.trim(), durationMin.coerceAtLeast(0)) }
             }
-            res.onSuccess { refresh(selectedDate) }
-                .onFailure { err -> errorMessage = err.message ?: "Failed to update log" }
+            res.onSuccess {
+                refresh(selectedDate)
+                if (timeStats != null) loadTimeStats(timeStatsDays)
+            }.onFailure { err -> errorMessage = err.message ?: "Failed to update log" }
         }
     }
 
@@ -400,11 +412,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) { runCatching { api().deleteLog(id) } }
-            res.onSuccess { refresh(selectedDate) }
-                .onFailure { err ->
-                    errorMessage = err.message ?: "Failed to delete log"
-                    refresh(selectedDate)
-                }
+            res.onSuccess {
+                refresh(selectedDate)
+                if (timeStats != null) loadTimeStats(timeStatsDays)
+            }.onFailure { err ->
+                errorMessage = err.message ?: "Failed to delete log"
+                refresh(selectedDate)
+            }
         }
     }
 

@@ -227,6 +227,8 @@ def main() -> None:
     p_add_l = sub.add_parser("add-log", help="Add a quick log / note")
     p_add_l.add_argument("text")
     p_add_l.add_argument("--tag", default="")
+    p_add_l.add_argument("--category", default="",
+                         choices=["", "work", "development", "physical", "maintenance", "personal", "leisure"])
     p_add_l.add_argument("--min", dest="duration_min", type=int, default=0, help="Optional duration in minutes")
     p_add_l.add_argument("--date", help="Logical date YYYY-MM-DD")
 
@@ -234,6 +236,8 @@ def main() -> None:
     p_edit_l.add_argument("id")
     p_edit_l.add_argument("--text")
     p_edit_l.add_argument("--tag")
+    p_edit_l.add_argument("--category",
+                          choices=["", "work", "development", "physical", "maintenance", "personal", "leisure"])
     p_edit_l.add_argument("--min", dest="duration_min", type=int)
     p_edit_l.add_argument("--date")
 
@@ -409,7 +413,7 @@ def main() -> None:
     elif args.cmd == "logs":
         res = api_call("GET", "/api/logs", query={"date": args.date, "days": args.days, "tag": args.tag})
     elif args.cmd == "add-log":
-        body = {"text": args.text, "tag": args.tag, "duration_min": args.duration_min}
+        body = {"text": args.text, "tag": args.tag, "category": args.category, "duration_min": args.duration_min}
         if args.date:
             body["date"] = args.date
         res = api_call("POST", "/api/logs", body)
@@ -419,6 +423,8 @@ def main() -> None:
             patch["text"] = args.text
         if args.tag is not None:
             patch["tag"] = args.tag
+        if args.category is not None:
+            patch["category"] = args.category
         if args.duration_min is not None:
             patch["duration_min"] = args.duration_min
         if args.date is not None:
