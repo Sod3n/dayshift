@@ -43,7 +43,7 @@ MAX_LOG_TEXT_LEN = 2000
 MAX_LOG_TAG_LEN = 40
 MAX_TIME_NOTE_LEN = 200
 RECENT_DAYS = 28
-API_VERSION = 8
+API_VERSION = 9
 # Activity time categories: first 4 count as "productive"; personal is separate (not productive);
 # leisure is tracked separately.
 TIME_CATEGORIES = ("work", "development", "physical", "maintenance", "personal", "leisure")
@@ -59,8 +59,36 @@ TIME_CATEGORY_ALIASES = {
     "personal": "personal",
     "leisure": "leisure",
 }
+VALID_IMPORTANCE = ("core", "standard", "optional")
+IMPORTANCE_WEIGHT = {"core": 3, "standard": 2, "optional": 1}
+VALID_TASK_EVAL_MODES = ("cadence", "weekly_volume", "flexible")
+VALID_COUNTER_EVAL_MODES = ("weekly_budget", "daily_strict", "flexible")
 # Subtask checks of one-off tasks don't depend on the day: they use this key instead of a date.
 ONE_OFF_CHECK_KEY = ""
+
+
+def format_compact_num(val: int) -> str:
+    a = abs(val)
+    if a < 1000:
+        return str(val)
+    sign = "-" if val < 0 else ""
+    whole = a // 1000
+    tenths = (a % 1000) // 100
+    rem = a % 100
+    if rem == 0 and tenths == 0:
+        return f"{sign}{whole}k"
+    if rem == 0 or a >= 10000:
+        return f"{sign}{whole}.{tenths}k"
+    return f"{sign}{a / 1000:.1f}k"
+
+
+def format_compact_dur(minutes: int) -> str:
+    if minutes <= 0:
+        return "0m"
+    if minutes < 60:
+        return f"{minutes}m"
+    h, m = divmod(minutes, 60)
+    return f"{h}h" if m == 0 else f"{h}h{m}m"
 
 
 def utc_now_iso(now: datetime | None = None) -> str:
@@ -207,6 +235,9 @@ class DayShiftStore:
                 completed_at TEXT,
                 duration_min INTEGER NOT NULL DEFAULT 0,
                 time_category TEXT NOT NULL DEFAULT '',
+                importance TEXT NOT NULL DEFAULT 'standard',
+                eval_mode TEXT NOT NULL DEFAULT 'cadence',
+                weekly_target_min INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -250,6 +281,9 @@ class DayShiftStore:
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0, 1)),
                 time_category TEXT NOT NULL DEFAULT '',
+                importance TEXT NOT NULL DEFAULT 'standard',
+                eval_mode TEXT NOT NULL DEFAULT 'weekly_budget',
+                weekly_target INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -316,9 +350,22 @@ class DayShiftStore:
         # v1.5: optional activity time category on tasks and counters
         if "time_category" not in cols:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN time_category TEXT NOT NULL DEFAULT ''")
+        # v1.6: importance tier & rolling 7-day evaluation mode
+        if "importance" not in cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN importance TEXT NOT NULL DEFAULT 'standard'")
+        if "eval_mode" not in cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN eval_mode TEXT NOT NULL DEFAULT 'cadence'")
+        if "weekly_target_min" not in cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN weekly_target_min INTEGER NOT NULL DEFAULT 0")
         counter_cols = self._table_columns("counters")
         if "time_category" not in counter_cols:
             self._conn.execute("ALTER TABLE counters ADD COLUMN time_category TEXT NOT NULL DEFAULT ''")
+        if "importance" not in counter_cols:
+            self._conn.execute("ALTER TABLE counters ADD COLUMN importance TEXT NOT NULL DEFAULT 'standard'")
+        if "eval_mode" not in counter_cols:
+            self._conn.execute("ALTER TABLE counters ADD COLUMN eval_mode TEXT NOT NULL DEFAULT 'weekly_budget'")
+        if "weekly_target" not in counter_cols:
+            self._conn.execute("ALTER TABLE counters ADD COLUMN weekly_target INTEGER NOT NULL DEFAULT 0")
         comp_cols = self._table_columns("task_completions")
         if "duration_min" not in comp_cols:
             self._conn.execute("ALTER TABLE task_completions ADD COLUMN duration_min INTEGER NOT NULL DEFAULT 0")
@@ -625,6 +672,308 @@ class DayShiftStore:
             pass
         return []
 
+    def _evaluate_task(self, row: sqlite3.Row, target_date: date, today_date: date) -> dict[str, Any]:
+        """Rolling 7-day evaluation of a task based on its eval_mode (cadence / weekly_volume / flexible)."""
+        importance = row["importance"] if row["importance"] in VALID_IMPORTANCE else "standard"
+        mode = row["eval_mode"] if row["eval_mode"] in VALID_TASK_EVAL_MODES else "cadence"
+        weekly_target_min = int(row["weekly_target_min"] or 0)
+        rule = row["repeat_rule"]
+        if rule == "none":
+            return {
+                "importance": importance,
+                "mode": "flexible",
+                "status": "flexible",
+                "score": None,
+                "label": "",
+                "detail": "One-off task",
+                "actual_7d": 0,
+                "target_7d": 0,
+            }
+
+        win_7_start = target_date - timedelta(days=6)
+        created_on = date.fromisoformat(row["created_at"][:10])
+        comp_rows = self._conn.execute(
+            "SELECT logical_date, duration_min FROM task_completions "
+            "WHERE task_id = ? AND logical_date BETWEEN ? AND ?",
+            (row["id"], win_7_start.isoformat(), target_date.isoformat()),
+        ).fetchall()
+        done_dates = {date.fromisoformat(r["logical_date"]) for r in comp_rows}
+        earliest_done = min(done_dates) if done_dates else created_on
+        eff_created = min(created_on, earliest_done)
+        win_start = max(win_7_start, eff_created)
+        active_days = max(1, (target_date - win_start).days + 1)
+
+        total_min = sum(int(r["duration_min"] or 0) for r in comp_rows)
+        sessions = len(comp_rows)
+
+        if mode == "flexible":
+            label = f"7d: {format_compact_dur(total_min)}" if total_min > 0 else f"7d: {sessions}x"
+            detail = (
+                f"{total_min} min across {sessions} session{'s' if sessions != 1 else ''} in {active_days}d"
+                if total_min > 0
+                else f"Done {sessions} time{'s' if sessions != 1 else ''} in {active_days}d (low-guilt)"
+            )
+            return {
+                "importance": importance,
+                "mode": mode,
+                "status": "flexible",
+                "score": None,
+                "label": label,
+                "detail": detail,
+                "actual_7d": total_min if total_min > 0 else sessions,
+                "target_7d": 0,
+            }
+
+        if mode == "weekly_volume":
+            raw_target = weekly_target_min if weekly_target_min > 0 else 60
+            eff_target = max(15, round(raw_target * active_days / 7.0)) if active_days < 7 else raw_target
+            score = min(100, round(total_min * 100 / eff_target))
+            status = "good" if score >= 85 else ("warn" if score >= 50 else "bad")
+            return {
+                "importance": importance,
+                "mode": mode,
+                "status": status,
+                "score": score,
+                "label": f"7d: {format_compact_dur(total_min)}/{format_compact_dur(eff_target)}",
+                "detail": f"{total_min}/{eff_target} min over {active_days}d ({sessions} session{'s' if sessions != 1 else ''})",
+                "actual_7d": total_min,
+                "target_7d": eff_target,
+            }
+
+        # cadence mode
+        rdays = self._parse_repeat_days(row["repeat_days"])
+        min_gap = int(row["min_gap_days"] or 0)
+        max_week = int(row["max_per_week"] or 0)
+        if min_gap > 0 or max_week > 0:
+            raw_exp = max_week if max_week > 0 else max(1, 7 // (min_gap + 1))
+            expected = max(1, round(raw_exp * active_days / 7.0))
+        else:
+            expected = 0
+            cur = win_start
+            while cur <= target_date:
+                if self._task_scheduled_on(rule, rdays, cur):
+                    if cur == today_date and cur not in done_dates:
+                        pass  # Don't penalize today before the day ends
+                    else:
+                        expected += 1
+                cur += timedelta(days=1)
+
+        if expected == 0:
+            return {
+                "importance": importance,
+                "mode": mode,
+                "status": "good",
+                "score": 100,
+                "label": "Due today",
+                "detail": f"Done {sessions}x so far (scheduled today)",
+                "actual_7d": sessions,
+                "target_7d": 1,
+            }
+
+        score = min(100, round(sessions * 100 / expected))
+        status = "good" if score >= 80 else ("warn" if score >= 50 else "bad")
+        return {
+            "importance": importance,
+            "mode": mode,
+            "status": status,
+            "score": score,
+            "label": f"7d: {sessions}/{expected}",
+            "detail": f"{sessions}/{expected} scheduled day{'s' if expected != 1 else ''} over {active_days}d",
+            "actual_7d": sessions,
+            "target_7d": expected,
+        }
+
+    def _evaluate_counter(self, row: sqlite3.Row, target_date: date, today_date: date) -> dict[str, Any]:
+        """Rolling 7-day evaluation of a counter based on eval_mode (weekly_budget / daily_strict / flexible)."""
+        importance = row["importance"] if row["importance"] in VALID_IMPORTANCE else "standard"
+        mode = row["eval_mode"] if row["eval_mode"] in VALID_COUNTER_EVAL_MODES else "weekly_budget"
+        target = int(row["target"] or 0)
+        weekly_target = int(row["weekly_target"] or 0)
+        direction = row["direction"]
+        unit = row["unit"]
+        unit_sfx = f" {unit}" if unit else ""
+
+        win_7_start = target_date - timedelta(days=6)
+        created_on = date.fromisoformat(row["created_at"][:10])
+        sum_rows = self._conn.execute(
+            "SELECT logical_date, COALESCE(SUM(amount), 0) AS total FROM counter_entries "
+            "WHERE counter_id = ? AND logical_date BETWEEN ? AND ? GROUP BY logical_date",
+            (row["id"], win_7_start.isoformat(), target_date.isoformat()),
+        ).fetchall()
+        day_totals = {date.fromisoformat(r["logical_date"]): int(r["total"]) for r in sum_rows}
+        earliest_log = min(day_totals.keys()) if day_totals else created_on
+        eff_created = min(created_on, earliest_log)
+        win_start = max(win_7_start, eff_created)
+        active_days = max(1, (target_date - win_start).days + 1)
+
+        positive_days = [d for d, tot in day_totals.items() if d >= win_start and tot > 0]
+        total_7d = sum(tot for d, tot in day_totals.items() if d >= win_start)
+        logged_days = len(positive_days)
+
+        if mode == "flexible" or (target <= 0 and weekly_target <= 0):
+            label = f"7d: {logged_days}d" if logged_days > 0 else "Flexible"
+            detail = f"Logged on {logged_days}/{active_days}d (total {total_7d}{unit_sfx})"
+            return {
+                "importance": importance,
+                "mode": "flexible",
+                "status": "flexible",
+                "score": None,
+                "label": label,
+                "detail": detail,
+                "actual_7d": total_7d,
+                "target_7d": 0,
+            }
+
+        if mode == "weekly_budget":
+            if direction == "max":
+                # Average only over days that actually have logged entries (excluding today if empty)
+                eval_days = [d for d in positive_days if not (d == today_date and day_totals.get(d, 0) <= 0)]
+                if not eval_days:
+                    return {
+                        "importance": importance,
+                        "mode": mode,
+                        "status": "flexible",
+                        "score": None,
+                        "label": "No 7d logs",
+                        "detail": "Log entries to score 7-day average",
+                        "actual_7d": 0,
+                        "target_7d": target,
+                    }
+                avg_day = round(sum(day_totals[d] for d in eval_days) / len(eval_days))
+                eff_cap = target if target > 0 else max(1, round(weekly_target / 7.0))
+                ratio = avg_day / float(eff_cap)
+                if ratio <= 1.05:
+                    status, score = "good", 100
+                elif ratio <= 1.15:
+                    status = "warn"
+                    score = max(55, round(100 - (ratio - 1.05) * 400))
+                else:
+                    status = "bad"
+                    score = max(0, round(55 - (ratio - 1.15) * 180))
+                return {
+                    "importance": importance,
+                    "mode": mode,
+                    "status": status,
+                    "score": score,
+                    "label": f"7d avg: {format_compact_num(avg_day)}/{format_compact_num(eff_cap)}",
+                    "detail": f"Avg {avg_day}/{eff_cap}{unit_sfx} across {len(eval_days)} logged day{'s' if len(eval_days) != 1 else ''}",
+                    "actual_7d": avg_day,
+                    "target_7d": eff_cap,
+                }
+            else:
+                raw_weekly = weekly_target if weekly_target > 0 else target * 7
+                eff_weekly = max(1, round(raw_weekly * active_days / 7.0)) if active_days < 7 else raw_weekly
+                score = min(100, round(total_7d * 100 / eff_weekly))
+                status = "good" if score >= 85 else ("warn" if score >= 55 else "bad")
+                if unit.lower() == "min":
+                    lbl = f"7d: {format_compact_dur(total_7d)}/{format_compact_dur(eff_weekly)}"
+                else:
+                    lbl = f"7d: {format_compact_num(total_7d)}/{format_compact_num(eff_weekly)}"
+                return {
+                    "importance": importance,
+                    "mode": mode,
+                    "status": status,
+                    "score": score,
+                    "label": lbl,
+                    "detail": f"{total_7d}/{eff_weekly}{unit_sfx} over {active_days}d",
+                    "actual_7d": total_7d,
+                    "target_7d": eff_weekly,
+                }
+
+        # daily_strict mode
+        met = 0
+        denom = 0
+        cur = win_start
+        while cur <= target_date:
+            tot = day_totals.get(cur, 0)
+            if direction == "max":
+                if tot > 0:
+                    denom += 1
+                    if tot <= target:
+                        met += 1
+            else:
+                if cur == today_date and tot < target:
+                    pass  # Today not over yet
+                else:
+                    denom += 1
+                    if tot >= target:
+                        met += 1
+            cur += timedelta(days=1)
+        if denom == 0:
+            return {
+                "importance": importance,
+                "mode": mode,
+                "status": "good",
+                "score": 100,
+                "label": "In progress",
+                "detail": "Evaluating as days complete",
+                "actual_7d": met,
+                "target_7d": 1,
+            }
+        score = min(100, round(met * 100 / denom))
+        status = "good" if score >= 85 else ("warn" if score >= 55 else "bad")
+        return {
+            "importance": importance,
+            "mode": mode,
+            "status": status,
+            "score": score,
+            "label": f"7d: {met}/{denom}d",
+            "detail": f"Hit daily target on {met}/{denom} day{'s' if denom != 1 else ''}",
+            "actual_7d": met,
+            "target_7d": denom,
+        }
+
+    def get_scorecard(self, date_override: str | None = None) -> dict[str, Any]:
+        info = self.current_day_info()
+        target_str = validate_date_str(date_override, "date") or info.logical_date_str
+        target_date = date.fromisoformat(target_str)
+        today_date = info.logical_date
+
+        items: list[dict[str, Any]] = []
+        with self._lock:
+            c_rows = self._conn.execute(
+                "SELECT * FROM counters WHERE archived = 0 ORDER BY pinned DESC, sort_order ASC, created_at ASC"
+            ).fetchall()
+            t_rows = self._conn.execute(
+                "SELECT * FROM tasks WHERE archived = 0 AND repeat_rule != 'none' ORDER BY priority DESC, sort_order ASC, created_at ASC"
+            ).fetchall()
+            for r in c_rows:
+                ev = self._evaluate_counter(r, target_date, today_date)
+                items.append({"kind": "counter", "id": r["id"], "name": r["name"], "unit": r["unit"], **ev})
+            for r in t_rows:
+                ev = self._evaluate_task(r, target_date, today_date)
+                items.append({"kind": "task", "id": r["id"], "name": r["title"], "unit": "", **ev})
+
+        imp_rank = {"core": 0, "standard": 1, "optional": 2}
+        st_rank = {"bad": 0, "warn": 1, "good": 2, "flexible": 3}
+        items.sort(key=lambda x: (imp_rank.get(x["importance"], 1), st_rank.get(x["status"], 3), x["name"].lower()))
+
+        w_sum = 0
+        w_total = 0
+        core_scores: list[int] = []
+        std_scores: list[int] = []
+        counts = {"good": 0, "warn": 0, "bad": 0, "flexible": 0}
+        for it in items:
+            counts[it["status"]] = counts.get(it["status"], 0) + 1
+            sc = it["score"]
+            if sc is not None:
+                w = IMPORTANCE_WEIGHT.get(it["importance"], 1)
+                w_sum += sc * w
+                w_total += w
+                if it["importance"] == "core":
+                    core_scores.append(sc)
+                elif it["importance"] == "standard":
+                    std_scores.append(sc)
+
+        return {
+            "logical_date": target_str,
+            "overall_score": round(w_sum / w_total) if w_total > 0 else None,
+            "core_score": round(sum(core_scores) / len(core_scores)) if core_scores else None,
+            "standard_score": round(sum(std_scores) / len(std_scores)) if std_scores else None,
+            "counts": counts,
+            "items": items,
+        }
+
     def _serialize_task(
         self,
         row: sqlite3.Row,
@@ -682,6 +1031,10 @@ class DayShiftStore:
             "completed_at": completed_at,
             "duration_min": duration_min,
             "time_category": row["time_category"],
+            "importance": row["importance"],
+            "eval_mode": row["eval_mode"],
+            "weekly_target_min": int(row["weekly_target_min"] or 0),
+            "evaluation": self._evaluate_task(row, target_date, self.current_day_info().logical_date),
             **stats,
             "subtasks": self._subtasks_for(row["id"], check_key),
             "created_at": row["created_at"],
@@ -715,6 +1068,10 @@ class DayShiftStore:
             "sort_order": row["sort_order"],
             "archived": bool(row["archived"]),
             "time_category": row["time_category"],
+            "importance": row["importance"],
+            "eval_mode": row["eval_mode"],
+            "weekly_target": int(row["weekly_target"] or 0),
+            "evaluation": self._evaluate_counter(row, date.fromisoformat(target_str), self.current_day_info().logical_date),
             "logical_date": target_str,
             "total": total,
             "remaining": remaining,
@@ -777,6 +1134,14 @@ class DayShiftStore:
         pinned = 1 if bool(payload.get("pinned", True)) else 0
         sort_order = int(payload.get("sort_order", 0))
         time_category = self._normalize_time_category(payload.get("time_category"), allow_empty=True)
+        importance = str(payload.get("importance", "standard")).strip().lower() or "standard"
+        if importance not in VALID_IMPORTANCE:
+            raise ValueError(f"importance must be one of {VALID_IMPORTANCE}")
+        default_mode = "weekly_budget" if target > 0 else "flexible"
+        eval_mode = str(payload.get("eval_mode", default_mode)).strip().lower() or default_mode
+        if eval_mode not in VALID_COUNTER_EVAL_MODES:
+            raise ValueError(f"eval_mode must be one of {VALID_COUNTER_EVAL_MODES}")
+        weekly_target = self._int_field(payload, "weekly_target", 0, 0, 10_000_000)
         counter_id = str(payload.get("id") or "").strip() or uuid.uuid4().hex[:12]
         now_iso = utc_now_iso(self._now())
 
@@ -784,10 +1149,14 @@ class DayShiftStore:
             self._conn.execute(
                 """
                 INSERT INTO counters
-                    (id, name, unit, target, direction, quick_adds, pinned, sort_order, archived, time_category, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                    (id, name, unit, target, direction, quick_adds, pinned, sort_order, archived,
+                     time_category, importance, eval_mode, weekly_target, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
                 """,
-                (counter_id, name, unit, target, direction, json.dumps(quick_adds), pinned, sort_order, time_category, now_iso, now_iso),
+                (
+                    counter_id, name, unit, target, direction, json.dumps(quick_adds),
+                    pinned, sort_order, time_category, importance, eval_mode, weekly_target, now_iso, now_iso,
+                ),
             )
             self._conn.commit()
         return self.get_counter(counter_id)  # type: ignore[return-value]
@@ -836,15 +1205,30 @@ class DayShiftStore:
             time_category = existing["time_category"]
             if "time_category" in payload:
                 time_category = self._normalize_time_category(payload["time_category"], allow_empty=True)
+            importance = existing["importance"]
+            if "importance" in payload:
+                importance = str(payload["importance"] or "standard").strip().lower()
+                if importance not in VALID_IMPORTANCE:
+                    raise ValueError(f"importance must be one of {VALID_IMPORTANCE}")
+            eval_mode = existing["eval_mode"]
+            if "eval_mode" in payload:
+                eval_mode = str(payload["eval_mode"] or "weekly_budget").strip().lower()
+                if eval_mode not in VALID_COUNTER_EVAL_MODES:
+                    raise ValueError(f"eval_mode must be one of {VALID_COUNTER_EVAL_MODES}")
+            weekly_target = self._int_field(payload, "weekly_target", int(existing["weekly_target"] or 0), 0, 10_000_000)
             now_iso = utc_now_iso(self._now())
             self._conn.execute(
                 """
                 UPDATE counters
                 SET name = ?, unit = ?, target = ?, direction = ?, quick_adds = ?,
-                    pinned = ?, sort_order = ?, archived = ?, time_category = ?, updated_at = ?
+                    pinned = ?, sort_order = ?, archived = ?, time_category = ?,
+                    importance = ?, eval_mode = ?, weekly_target = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (name, unit, target, direction, quick_adds_json, pinned, sort_order, archived, time_category, now_iso, counter_id),
+                (
+                    name, unit, target, direction, quick_adds_json, pinned, sort_order, archived,
+                    time_category, importance, eval_mode, weekly_target, now_iso, counter_id,
+                ),
             )
             self._conn.commit()
         return self.get_counter(counter_id)
@@ -1560,6 +1944,13 @@ class DayShiftStore:
             due_date = None
         sort_order = int(payload.get("sort_order", 0))
         time_category = self._normalize_time_category(payload.get("time_category"), allow_empty=True)
+        importance = str(payload.get("importance", "standard")).strip().lower() or "standard"
+        if importance not in VALID_IMPORTANCE:
+            raise ValueError(f"importance must be one of {VALID_IMPORTANCE}")
+        eval_mode = str(payload.get("eval_mode", "cadence")).strip().lower() or "cadence"
+        if eval_mode not in VALID_TASK_EVAL_MODES:
+            raise ValueError(f"eval_mode must be one of {VALID_TASK_EVAL_MODES}")
+        weekly_target_min = self._int_field(payload, "weekly_target_min", 0, 0, 10080)
         now_iso = utc_now_iso(self._now())
         task_id = uuid.uuid4().hex[:12]
 
@@ -1569,13 +1960,15 @@ class DayShiftStore:
                 INSERT INTO tasks
                     (id, title, section, is_recurring, repeat_rule, repeat_days, list_name, priority,
                      time_of_day, min_gap_days, max_per_week,
-                     notes, due_date, sort_order, archived, time_category, created_at, updated_at)
-                VALUES (?, ?, 'general', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                     notes, due_date, sort_order, archived, time_category,
+                     importance, eval_mode, weekly_target_min, created_at, updated_at)
+                VALUES (?, ?, 'general', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task_id, title, is_recurring, repeat_rule, json.dumps(repeat_days),
                     list_name, priority, time_of_day, min_gap, max_week,
-                    notes, due_date, sort_order, time_category, now_iso, now_iso,
+                    notes, due_date, sort_order, time_category,
+                    importance, eval_mode, weekly_target_min, now_iso, now_iso,
                 ),
             )
             self._replace_subtasks(task_id, subtasks)
@@ -1627,6 +2020,17 @@ class DayShiftStore:
             time_category = existing["time_category"]
             if "time_category" in payload:
                 time_category = self._normalize_time_category(payload["time_category"], allow_empty=True)
+            importance = existing["importance"]
+            if "importance" in payload:
+                importance = str(payload["importance"] or "standard").strip().lower()
+                if importance not in VALID_IMPORTANCE:
+                    raise ValueError(f"importance must be one of {VALID_IMPORTANCE}")
+            eval_mode = existing["eval_mode"]
+            if "eval_mode" in payload:
+                eval_mode = str(payload["eval_mode"] or "cadence").strip().lower()
+                if eval_mode not in VALID_TASK_EVAL_MODES:
+                    raise ValueError(f"eval_mode must be one of {VALID_TASK_EVAL_MODES}")
+            weekly_target_min = self._int_field(payload, "weekly_target_min", int(existing["weekly_target_min"] or 0), 0, 10080)
 
             now_iso = utc_now_iso(self._now())
             self._conn.execute(
@@ -1634,13 +2038,15 @@ class DayShiftStore:
                 UPDATE tasks
                 SET title = ?, section = 'general', is_recurring = ?, repeat_rule = ?, repeat_days = ?,
                     list_name = ?, priority = ?, time_of_day = ?, min_gap_days = ?, max_per_week = ?,
-                    notes = ?, due_date = ?, sort_order = ?, archived = ?, time_category = ?, updated_at = ?
+                    notes = ?, due_date = ?, sort_order = ?, archived = ?, time_category = ?,
+                    importance = ?, eval_mode = ?, weekly_target_min = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
                     title, is_recurring, repeat_rule, json.dumps(repeat_days),
                     list_name, priority, time_of_day, min_gap, max_week,
-                    notes, due_date, sort_order, archived, time_category, now_iso, task_id,
+                    notes, due_date, sort_order, archived, time_category,
+                    importance, eval_mode, weekly_target_min, now_iso, task_id,
                 ),
             )
             if subtasks is not None:
@@ -2275,6 +2681,11 @@ def make_handler(store: DayShiftStore, api_token: str | None) -> type[BaseHTTPRe
                             else:
                                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "time entry not found"})
                             return
+
+                if method == "GET" and path == "/api/scorecard":
+                    date_param = qs.get("date", [None])[0]
+                    self._send_json(HTTPStatus.OK, store.get_scorecard(date_param))
+                    return
 
                 if method == "GET" and path == "/api/settings":
                     self._send_json(HTTPStatus.OK, store.get_settings())

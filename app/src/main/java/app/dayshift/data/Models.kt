@@ -113,6 +113,10 @@ data class TaskItem(
     /** Optional logged duration (minutes) for this task's completion on the shown day; 0 = not logged. */
     val durationMin: Int = 0,
     val timeCategory: String = "",
+    val importance: String = "standard", // "core", "standard", "optional"
+    val evalMode: String = "cadence",    // "cadence", "weekly_volume", "flexible"
+    val weeklyTargetMin: Int = 0,
+    val evaluation: Evaluation? = null,
     val avgDurationMin: Int? = null,
     val totalDurationMin: Int = 0,
     val durationSamples: Int = 0,
@@ -158,6 +162,9 @@ data class TaskDraft(
     val minGapDays: Int = 0,
     val maxPerWeek: Int = 0,
     val timeCategory: String = "",
+    val importance: String = "standard",
+    val evalMode: String = "cadence",
+    val weeklyTargetMin: Int = 0,
 )
 
 data class CounterEntry(
@@ -179,6 +186,10 @@ data class CounterItem(
     val pinned: Boolean = true,
     val sortOrder: Int = 0,
     val timeCategory: String = "",
+    val importance: String = "standard",
+    val evalMode: String = "weekly_budget",
+    val weeklyTarget: Int = 0,
+    val evaluation: Evaluation? = null,
     val logicalDate: String = "",
     val total: Int = 0,
     val remaining: Int = 0,
@@ -294,6 +305,37 @@ data class TimeStatsResponse(
     val days: List<DayTimeSummary>,
 )
 
+data class Evaluation(
+    val importance: String = "standard",
+    val mode: String = "",
+    val status: String = "flexible", // "good", "warn", "bad", "flexible"
+    val score: Int? = null,
+    val label: String = "",
+    val detail: String = "",
+    val actual7d: Int = 0,
+    val target7d: Int = 0,
+)
+
+data class ScorecardItem(
+    val kind: String, // "task" or "counter"
+    val id: String,
+    val name: String,
+    val unit: String = "",
+    val evaluation: Evaluation,
+)
+
+data class ScorecardResponse(
+    val logicalDate: String,
+    val overallScore: Int?,
+    val coreScore: Int?,
+    val standardScore: Int?,
+    val goodCount: Int,
+    val warnCount: Int,
+    val badCount: Int,
+    val flexibleCount: Int,
+    val items: List<ScorecardItem>,
+)
+
 data class DaySnapshot(
     val logicalDate: String,
     val currentLogicalDate: String,
@@ -375,6 +417,10 @@ object DayShiftJson {
             completedAt = obj.optString("completed_at", "").takeIf { it.isNotEmpty() && !obj.isNull("completed_at") },
             durationMin = obj.optInt("duration_min", 0).coerceAtLeast(0),
             timeCategory = obj.optString("time_category", ""),
+            importance = obj.optString("importance", "standard").ifBlank { "standard" },
+            evalMode = obj.optString("eval_mode", "cadence").ifBlank { "cadence" },
+            weeklyTargetMin = obj.optInt("weekly_target_min", 0).coerceAtLeast(0),
+            evaluation = parseEvaluation(obj.optJSONObject("evaluation")),
             avgDurationMin = avgDuration,
             totalDurationMin = durs.optInt("total", 0).coerceAtLeast(0),
             durationSamples = durs.optInt("samples", 0).coerceAtLeast(0),
@@ -419,6 +465,10 @@ object DayShiftJson {
             pinned = obj.optBoolean("pinned", true),
             sortOrder = obj.optInt("sort_order", 0),
             timeCategory = obj.optString("time_category", ""),
+            importance = obj.optString("importance", "standard").ifBlank { "standard" },
+            evalMode = obj.optString("eval_mode", "weekly_budget").ifBlank { "weekly_budget" },
+            weeklyTarget = obj.optInt("weekly_target", 0).coerceAtLeast(0),
+            evaluation = parseEvaluation(obj.optJSONObject("evaluation")),
             logicalDate = obj.optString("logical_date", ""),
             total = total,
             remaining = obj.optInt("remaining", if (target > 0) target - total else 0),
@@ -495,6 +545,62 @@ object DayShiftJson {
         )
     }
 
+    fun parseEvaluation(obj: JSONObject?): Evaluation? {
+        if (obj == null) return null
+        val score = if (obj.has("score") && !obj.isNull("score")) obj.optInt("score", 0) else null
+        return Evaluation(
+            importance = obj.optString("importance", "standard"),
+            mode = obj.optString("mode", ""),
+            status = obj.optString("status", "flexible"),
+            score = score,
+            label = obj.optString("label", ""),
+            detail = obj.optString("detail", ""),
+            actual7d = obj.optInt("actual_7d", 0),
+            target7d = obj.optInt("target_7d", 0),
+        )
+    }
+
+    fun evaluationToJson(ev: Evaluation): JSONObject = JSONObject().apply {
+        put("importance", ev.importance)
+        put("mode", ev.mode)
+        put("status", ev.status)
+        put("score", ev.score ?: JSONObject.NULL)
+        put("label", ev.label)
+        put("detail", ev.detail)
+        put("actual_7d", ev.actual7d)
+        put("target_7d", ev.target7d)
+    }
+
+    fun parseScorecard(raw: String): ScorecardResponse {
+        val obj = JSONObject(raw)
+        val counts = obj.optJSONObject("counts") ?: JSONObject()
+        val itemsArr = obj.optJSONArray("items") ?: JSONArray()
+        val items = (0 until itemsArr.length()).mapNotNull { i ->
+            val it = itemsArr.optJSONObject(i) ?: return@mapNotNull null
+            val ev = parseEvaluation(it) ?: return@mapNotNull null
+            ScorecardItem(
+                kind = it.optString("kind", "task"),
+                id = it.optString("id", ""),
+                name = it.optString("name", ""),
+                unit = it.optString("unit", ""),
+                evaluation = ev,
+            )
+        }
+        fun optNullableInt(key: String): Int? =
+            if (obj.has(key) && !obj.isNull(key)) obj.optInt(key, 0) else null
+        return ScorecardResponse(
+            logicalDate = obj.optString("logical_date", ""),
+            overallScore = optNullableInt("overall_score"),
+            coreScore = optNullableInt("core_score"),
+            standardScore = optNullableInt("standard_score"),
+            goodCount = counts.optInt("good", 0),
+            warnCount = counts.optInt("warn", 0),
+            badCount = counts.optInt("bad", 0),
+            flexibleCount = counts.optInt("flexible", 0),
+            items = items,
+        )
+    }
+
     fun parseDaySnapshot(raw: String): DaySnapshot {
         val obj = JSONObject(raw)
         val settings = parseSettings(obj.optJSONObject("settings") ?: JSONObject())
@@ -551,6 +657,10 @@ object DayShiftJson {
             co.put("pinned", c.pinned)
             co.put("sort_order", c.sortOrder)
             co.put("time_category", c.timeCategory)
+            co.put("importance", c.importance)
+            co.put("eval_mode", c.evalMode)
+            co.put("weekly_target", c.weeklyTarget)
+            c.evaluation?.let { co.put("evaluation", evaluationToJson(it)) }
             co.put("logical_date", c.logicalDate)
             co.put("total", c.total)
             co.put("remaining", c.remaining)
@@ -606,6 +716,10 @@ object DayShiftJson {
             if (t.completedAt != null) o.put("completed_at", t.completedAt)
             o.put("duration_min", t.durationMin)
             o.put("time_category", t.timeCategory)
+            o.put("importance", t.importance)
+            o.put("eval_mode", t.evalMode)
+            o.put("weekly_target_min", t.weeklyTargetMin)
+            t.evaluation?.let { o.put("evaluation", evaluationToJson(it)) }
             val durLogArr = JSONArray()
             t.durationLog.forEach { e ->
                 durLogArr.put(JSONObject().put("date", e.date).put("duration_min", e.durationMin))

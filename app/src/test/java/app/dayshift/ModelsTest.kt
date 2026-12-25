@@ -333,4 +333,40 @@ class ModelsTest {
         assertEquals("0m", DayShiftJson.formatDurationOrZero(0))
         assertEquals("1h 30m", DayShiftJson.formatDurationOrZero(90))
     }
+
+    @Test
+    fun parsesWeeklyScorecardAndEvaluations() {
+        val raw = """
+            {
+              "logical_date": "2026-12-25",
+              "overall_score": 82,
+              "core_score": 90,
+              "standard_score": 70,
+              "counts": {"good": 2, "warn": 1, "bad": 0, "flexible": 1},
+              "items": [
+                {
+                  "kind": "counter",
+                  "id": "calories",
+                  "name": "Calories",
+                  "unit": "kcal",
+                  "importance": "core",
+                  "mode": "weekly_budget",
+                  "status": "good",
+                  "score": 100,
+                  "label": "7d avg: 1.6k/1.5k",
+                  "detail": "Avg 1571/1500 kcal across 7 logged days",
+                  "actual_7d": 1571,
+                  "target_7d": 1500
+                }
+              ]
+            }
+        """.trimIndent()
+        val sc = DayShiftJson.parseScorecard(raw)
+        assertEquals(82, sc.overallScore)
+        assertEquals(90, sc.coreScore)
+        assertEquals(2, sc.goodCount)
+        assertEquals(1, sc.items.size)
+        assertEquals("7d avg: 1.6k/1.5k", sc.items[0].evaluation.label)
+        assertEquals("good", sc.items[0].evaluation.status)
+    }
 }

@@ -11,6 +11,7 @@ import app.dayshift.data.ApiClient
 import app.dayshift.data.DayShiftJson
 import app.dayshift.data.DaySnapshot
 import app.dayshift.data.LocalStore
+import app.dayshift.data.ScorecardResponse
 import app.dayshift.data.Subtask
 import app.dayshift.data.TaskDraft
 import app.dayshift.data.TaskItem
@@ -59,6 +60,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var timeStatsDays by mutableStateOf(14)
         private set
     var isLoadingTimeStats by mutableStateOf(false)
+        private set
+    var scorecard by mutableStateOf<ScorecardResponse?>(null)
+        private set
+    var isLoadingScorecard by mutableStateOf(false)
         private set
 
     init {
@@ -262,12 +267,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         quickAdds: List<Int>,
         pinned: Boolean,
         timeCategory: String = "",
+        importance: String = "standard",
+        evalMode: String = "weekly_budget",
+        weeklyTarget: Int = 0,
     ) {
         if (name.isBlank()) return
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
                 runCatching {
-                    api().createCounter(name.trim(), unit.trim(), target, direction, quickAdds, pinned, timeCategory)
+                    api().createCounter(
+                        name.trim(), unit.trim(), target, direction, quickAdds, pinned,
+                        timeCategory, importance, evalMode, weeklyTarget,
+                    )
                 }
             }
             res.onSuccess { refresh(selectedDate) }
@@ -284,12 +295,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         quickAdds: List<Int>,
         pinned: Boolean,
         timeCategory: String = "",
+        importance: String = "standard",
+        evalMode: String = "weekly_budget",
+        weeklyTarget: Int = 0,
     ) {
         if (name.isBlank()) return
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
                 runCatching {
-                    api().updateCounter(id, name.trim(), unit.trim(), target, direction, quickAdds, pinned, timeCategory)
+                    api().updateCounter(
+                        id, name.trim(), unit.trim(), target, direction, quickAdds, pinned,
+                        timeCategory, importance, evalMode, weeklyTarget,
+                    )
                 }
             }
             res.onSuccess { refresh(selectedDate) }
@@ -402,6 +419,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             isLoadingTimeStats = false
             res.onSuccess { timeStats = it }
                 .onFailure { err -> errorMessage = err.message ?: "Failed to load time graphs" }
+        }
+    }
+
+    fun loadScorecard() {
+        if (!isConfigured) return
+        viewModelScope.launch {
+            isLoadingScorecard = true
+            val res = withContext(Dispatchers.IO) { runCatching { api().getScorecard(selectedDate) } }
+            isLoadingScorecard = false
+            res.onSuccess { scorecard = it }
+                .onFailure { err -> errorMessage = err.message ?: "Failed to load scorecard" }
         }
     }
 

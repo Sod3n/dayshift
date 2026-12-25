@@ -78,7 +78,7 @@ class DayShiftApiTests(unittest.TestCase):
         status, body = self._req("GET", "/health", auth=False)
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
-        self.assertEqual(body["api_version"], 8)
+        self.assertEqual(body["api_version"], 9)
 
         status, _ = self._req("GET", "/api/today", auth=False)
         self.assertEqual(status, 401)
@@ -599,6 +599,85 @@ class DayShiftApiTests(unittest.TestCase):
         self.assertEqual(status, 400)
         # Keep unused ids referenced cleanly
         self.assertTrue(pers_e["id"] and leis_e["id"])
+
+    def test_evaluation_modes_and_weekly_scorecard(self) -> None:
+        # 1) Calories (max, weekly_budget): 6 days at 1500 + 1 spike day at 2000 = 1571 avg -> GOOD
+        _, _ = self._req(
+            "PATCH",
+            "/api/counters/calories",
+            {"target": 1500, "direction": "max", "importance": "core", "eval_mode": "weekly_budget"},
+        )
+        for day_offset, kcal in [(6, 1500), (5, 1500), (4, 1500), (3, 2000), (2, 1500), (1, 1500), (0, 1500)]:
+            d = (datetime(2026, 12, 16) - timedelta(days=day_offset)).strftime("%Y-%m-%d")
+            self._req("POST", "/api/counters/calories/entries", {"amount": kcal, "date": d})
+        _, cal = self._req("GET", "/api/counters/calories")
+        self.assertEqual(cal["evaluation"]["status"], "good")
+        self.assertEqual(cal["evaluation"]["score"], 100)
+
+        # Now another max counter at 2000 every single day for a week -> BAD
+        _, cal_bad = self._req(
+            "POST",
+            "/api/counters",
+            {"name": "BadCal", "unit": "kcal", "target": 1500, "direction": "max", "importance": "core", "eval_mode": "weekly_budget"},
+        )
+        for day_offset in range(7):
+            d = (datetime(2026, 12, 16) - timedelta(days=day_offset)).strftime("%Y-%m-%d")
+            self._req("POST", f"/api/counters/{cal_bad['id']}/entries", {"amount": 2000, "date": d})
+        _, cal_bad_now = self._req("GET", f"/api/counters/{cal_bad['id']}")
+        self.assertEqual(cal_bad_now["evaluation"]["status"], "bad")
+
+        # 2) Drawing (weekly_volume): 3h (180m) on one day + skipping others -> GOOD
+        _, art_good = self._req(
+            "POST",
+            "/api/tasks",
+            {
+                "title": "Drawing",
+                "repeat_rule": "daily",
+                "importance": "standard",
+                "eval_mode": "weekly_volume",
+                "weekly_target_min": 180,
+            },
+        )
+        self._req("POST", f"/api/tasks/{art_good['id']}/toggle", {"date": "2026-12-14", "duration_min": 180})
+        _, art_good_now = self._req("GET", f"/api/tasks/{art_good['id']}")
+        self.assertEqual(art_good_now["evaluation"]["status"], "good")
+        self.assertEqual(art_good_now["evaluation"]["score"], 100)
+
+        # Drawing 5 mins + skipping 2 days -> BAD
+        _, art_bad = self._req(
+            "POST",
+            "/api/tasks",
+            {
+                "title": "Sketch",
+                "repeat_rule": "daily",
+                "importance": "standard",
+                "eval_mode": "weekly_volume",
+                "weekly_target_min": 180,
+            },
+        )
+        self._req("POST", f"/api/tasks/{art_bad['id']}/toggle", {"date": "2026-12-14", "duration_min": 5})
+        _, art_bad_now = self._req("GET", f"/api/tasks/{art_bad['id']}")
+        self.assertEqual(art_bad_now["evaluation"]["status"], "bad")
+
+        # Flexible task never hurts score
+        _, flex = self._req(
+            "POST",
+            "/api/tasks",
+            {"title": "Room cleaning", "repeat_rule": "daily", "importance": "optional", "eval_mode": "flexible"},
+        )
+        self.assertEqual(flex["evaluation"]["status"], "flexible")
+        self.assertIsNone(flex["evaluation"]["score"])
+
+        # Scorecard endpoint
+        status, sc = self._req("GET", "/api/scorecard")
+        self.assertEqual(status, 200)
+        self.assertIsNotNone(sc["overall_score"])
+        self.assertEqual(sc["counts"]["good"], 2)
+        self.assertEqual(sc["counts"]["bad"], 2)
+        self.assertEqual(sc["counts"]["flexible"], 1)
+        # Core items come first, and bad before good within same tier
+        self.assertEqual(sc["items"][0]["id"], cal_bad["id"])
+        self.assertEqual(sc["items"][1]["id"], "calories")
 
 
 if __name__ == "__main__":

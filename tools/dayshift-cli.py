@@ -132,6 +132,9 @@ def main() -> None:
     p_add.add_argument("--time-category", default="",
                        choices=["", "work", "development", "physical", "maintenance", "personal", "leisure"],
                        help="Activity time category for task durations")
+    p_add.add_argument("--importance", choices=["core", "standard", "optional"], default="standard")
+    p_add.add_argument("--eval-mode", choices=["cadence", "weekly_volume", "flexible"], default="cadence")
+    p_add.add_argument("--weekly-target-min", type=int, default=0, help="Weekly minutes target for weekly_volume mode")
 
     p_edit = sub.add_parser("edit-task", help="Edit a task")
     p_edit.add_argument("id")
@@ -150,6 +153,9 @@ def main() -> None:
     p_edit.add_argument("--time-category",
                         choices=["", "work", "development", "physical", "maintenance", "personal", "leisure"],
                         help="Activity time category for task durations (empty clears)")
+    p_edit.add_argument("--importance", choices=["core", "standard", "optional"])
+    p_edit.add_argument("--eval-mode", choices=["cadence", "weekly_volume", "flexible"])
+    p_edit.add_argument("--weekly-target-min", type=int, help="Weekly minutes target for weekly_volume mode")
 
     p_toggle = sub.add_parser("toggle", help="Toggle task completion (optionally with minutes spent)")
     p_toggle.add_argument("id")
@@ -182,6 +188,9 @@ def main() -> None:
     p_add_c.add_argument("--time-category", default="",
                          choices=["", "work", "development", "physical", "maintenance", "personal", "leisure"],
                          help="Link minute counter entries to an activity time category")
+    p_add_c.add_argument("--importance", choices=["core", "standard", "optional"], default="standard")
+    p_add_c.add_argument("--eval-mode", choices=["weekly_budget", "daily_strict", "flexible"])
+    p_add_c.add_argument("--weekly-target", type=int, default=0)
 
     p_edit_c = sub.add_parser("edit-counter", help="Edit a numeric counter")
     p_edit_c.add_argument("id")
@@ -194,6 +203,9 @@ def main() -> None:
     p_edit_c.add_argument("--time-category",
                           choices=["", "work", "development", "physical", "maintenance", "personal", "leisure"],
                           help="Link minute counter entries to an activity time category (empty clears)")
+    p_edit_c.add_argument("--importance", choices=["core", "standard", "optional"])
+    p_edit_c.add_argument("--eval-mode", choices=["weekly_budget", "daily_strict", "flexible"])
+    p_edit_c.add_argument("--weekly-target", type=int)
 
     p_del_c = sub.add_parser("del-counter", help="Delete a numeric counter")
     p_del_c.add_argument("id")
@@ -259,6 +271,9 @@ def main() -> None:
     p_tstats = sub.add_parser("time-stats", help="Multi-day activity time stats")
     p_tstats.add_argument("--days", type=int, default=14)
 
+    p_sc = sub.add_parser("scorecard", help="Rolling 7-day importance & evaluation scorecard")
+    p_sc.add_argument("--date", help="Logical date YYYY-MM-DD")
+
     args = p.parse_args()
     if args.cmd == "today":
         res = api_call("GET", "/api/today", query={"date": args.date})
@@ -277,6 +292,9 @@ def main() -> None:
             "min_gap_days": args.min_gap,
             "max_per_week": args.max_week,
             "time_category": args.time_category,
+            "importance": args.importance,
+            "eval_mode": args.eval_mode,
+            "weekly_target_min": args.weekly_target_min,
         }
         if args.days:
             body["repeat_days"] = parse_csv_ints(args.days)
@@ -309,6 +327,12 @@ def main() -> None:
             patch["max_per_week"] = args.max_week
         if args.time_category is not None:
             patch["time_category"] = args.time_category
+        if args.importance is not None:
+            patch["importance"] = args.importance
+        if args.eval_mode is not None:
+            patch["eval_mode"] = args.eval_mode
+        if args.weekly_target_min is not None:
+            patch["weekly_target_min"] = args.weekly_target_min
         res = api_call("PATCH", f"/api/tasks/{args.id}", patch)
     elif args.cmd == "toggle":
         body = {}
@@ -340,7 +364,11 @@ def main() -> None:
             "direction": args.direction,
             "pinned": not args.unpinned,
             "time_category": args.time_category,
+            "importance": args.importance,
+            "weekly_target": args.weekly_target,
         }
+        if args.eval_mode is not None:
+            body["eval_mode"] = args.eval_mode
         if args.quick:
             body["quick_adds"] = parse_csv_ints(args.quick)
         res = api_call("POST", "/api/counters", body)
@@ -360,6 +388,12 @@ def main() -> None:
             patch["pinned"] = args.pinned == "true"
         if args.time_category is not None:
             patch["time_category"] = args.time_category
+        if args.importance is not None:
+            patch["importance"] = args.importance
+        if args.eval_mode is not None:
+            patch["eval_mode"] = args.eval_mode
+        if args.weekly_target is not None:
+            patch["weekly_target"] = args.weekly_target
         res = api_call("PATCH", f"/api/counters/{args.id}", patch)
     elif args.cmd == "del-counter":
         res = api_call("DELETE", f"/api/counters/{args.id}")
@@ -424,6 +458,8 @@ def main() -> None:
         res = api_call("POST", "/api/time/timer/stop", body)
     elif args.cmd == "time-stats":
         res = api_call("GET", "/api/time/stats", query={"days": args.days})
+    elif args.cmd == "scorecard":
+        res = api_call("GET", "/api/scorecard", query={"date": args.date})
     else:
         sys.exit(2)
 

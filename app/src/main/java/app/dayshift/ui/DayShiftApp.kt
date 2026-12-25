@@ -213,8 +213,8 @@ fun DayShiftRoot(
             CounterEditorDialog(
                 existing = null,
                 onDismiss = { showCreateCounter = false },
-                onSave = { name, unit, target, direction, quickAdds, pinned, timeCategory ->
-                    vm.createCounter(name, unit, target, direction, quickAdds, pinned, timeCategory)
+                onSave = { name, unit, target, direction, quickAdds, pinned, timeCategory, importance, evalMode, weeklyTarget ->
+                    vm.createCounter(name, unit, target, direction, quickAdds, pinned, timeCategory, importance, evalMode, weeklyTarget)
                     showCreateCounter = false
                 },
                 onDelete = null,
@@ -225,8 +225,8 @@ fun DayShiftRoot(
             CounterEditorDialog(
                 existing = c,
                 onDismiss = { editingCounter = null },
-                onSave = { name, unit, target, direction, quickAdds, pinned, timeCategory ->
-                    vm.updateCounter(c.id, name, unit, target, direction, quickAdds, pinned, timeCategory)
+                onSave = { name, unit, target, direction, quickAdds, pinned, timeCategory, importance, evalMode, weeklyTarget ->
+                    vm.updateCounter(c.id, name, unit, target, direction, quickAdds, pinned, timeCategory, importance, evalMode, weeklyTarget)
                     editingCounter = null
                 },
                 onDelete = {
@@ -736,7 +736,7 @@ private fun CounterCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
                             counter.name,
                             color = DSColors.Muted,
@@ -744,8 +744,12 @@ private fun CounterCard(
                             fontWeight = FontWeight.Medium,
                         )
                         if (counter.pinned) {
-                            Text(" · Widget", color = DSColors.Accent, fontSize = 11.sp)
+                            Text("· Widget", color = DSColors.Accent, fontSize = 11.sp)
                         }
+                    }
+                    if (counter.evaluation != null) {
+                        Spacer(Modifier.height(3.dp))
+                        EvaluationBadge(evaluation = counter.evaluation)
                     }
                     Row(verticalAlignment = Alignment.Bottom) {
                         Text(
@@ -1031,6 +1035,10 @@ private fun TaskRow(
                     fontSize = 15.sp,
                     textDecoration = if (task.completed) TextDecoration.LineThrough else TextDecoration.None,
                 )
+                if (task.evaluation != null) {
+                    Spacer(Modifier.height(2.dp))
+                    EvaluationBadge(evaluation = task.evaluation)
+                }
                 val durationLabel = if (task.completed && task.durationMin > 0) {
                     DayShiftJson.formatDuration(task.durationMin)
                 } else {
@@ -1284,6 +1292,11 @@ private fun TaskEditorDialog(
     var minGapDays by remember { mutableIntStateOf(existing?.minGapDays ?: 0) }
     var maxPerWeek by remember { mutableIntStateOf(existing?.maxPerWeek ?: 0) }
     var timeCategory by remember { mutableStateOf(existing?.timeCategory ?: "") }
+    var importance by remember { mutableStateOf(existing?.importance ?: "standard") }
+    var evalMode by remember { mutableStateOf(existing?.evalMode ?: "cadence") }
+    var weeklyTargetMinText by remember {
+        mutableStateOf(if ((existing?.weeklyTargetMin ?: 0) > 0) existing!!.weeklyTargetMin.toString() else "")
+    }
     // New subtasks have an empty id; the server assigns one
     val subtasks = remember { mutableStateListOf<Subtask>().apply { addAll(existing?.subtasks.orEmpty()) } }
 
@@ -1391,6 +1404,31 @@ private fun TaskEditorDialog(
                     selectedKey = timeCategory,
                     onSelect = { timeCategory = it },
                 )
+                if (repeatRule != "none") {
+                    Text("Importance tier", color = DSColors.Muted, fontSize = 12.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TogglePill("Core", importance == "core", DSColors.Accent, { importance = "core" }, Modifier.weight(1f))
+                        TogglePill("Standard", importance == "standard", DSColors.Green, { importance = "standard" }, Modifier.weight(1f))
+                        TogglePill("Optional", importance == "optional", DSColors.Muted, { importance = "optional" }, Modifier.weight(1f))
+                    }
+                    Text("7-day evaluation mode", color = DSColors.Muted, fontSize = 12.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TogglePill("Cadence", evalMode == "cadence", DSColors.Accent, { evalMode = "cadence" }, Modifier.weight(1f))
+                        TogglePill("Weekly vol", evalMode == "weekly_volume", DSColors.Amber, { evalMode = "weekly_volume" }, Modifier.weight(1f))
+                        TogglePill("Flexible", evalMode == "flexible", DSColors.Muted, { evalMode = "flexible" }, Modifier.weight(1f))
+                    }
+                    if (evalMode == "weekly_volume") {
+                        OutlinedTextField(
+                            value = weeklyTargetMinText,
+                            onValueChange = { weeklyTargetMinText = it },
+                            label = { Text("Weekly target (minutes)") },
+                            placeholder = { Text("e.g. 180 (3h/week)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = listName,
                     onValueChange = { listName = it },
@@ -1410,6 +1448,7 @@ private fun TaskEditorDialog(
         confirmButton = {
             Button(
                 onClick = {
+                    val weeklyMin = weeklyTargetMinText.trim().toIntOrNull()?.coerceIn(0, 10080) ?: 0
                     onSave(
                         TaskDraft(
                             title = title,
@@ -1423,6 +1462,9 @@ private fun TaskEditorDialog(
                             minGapDays = if (repeatRule == "none") 0 else minGapDays,
                             maxPerWeek = if (repeatRule == "none") 0 else maxPerWeek,
                             timeCategory = timeCategory,
+                            importance = importance,
+                            evalMode = if (repeatRule == "none") "flexible" else evalMode,
+                            weeklyTargetMin = if (evalMode == "weekly_volume") weeklyMin else 0,
                         )
                     )
                 },
@@ -1538,7 +1580,18 @@ private fun TaskDurationDialog(
 private fun CounterEditorDialog(
     existing: CounterItem?,
     onDismiss: () -> Unit,
-    onSave: (name: String, unit: String, target: Int, direction: String, quickAdds: List<Int>, pinned: Boolean, timeCategory: String) -> Unit,
+    onSave: (
+        name: String,
+        unit: String,
+        target: Int,
+        direction: String,
+        quickAdds: List<Int>,
+        pinned: Boolean,
+        timeCategory: String,
+        importance: String,
+        evalMode: String,
+        weeklyTarget: Int,
+    ) -> Unit,
     onDelete: (() -> Unit)?,
 ) {
     var name by remember { mutableStateOf(existing?.name ?: "") }
@@ -1550,6 +1603,11 @@ private fun CounterEditorDialog(
     }
     var pinned by remember { mutableStateOf(existing?.pinned ?: true) }
     var timeCategory by remember { mutableStateOf(existing?.timeCategory ?: "") }
+    var importance by remember { mutableStateOf(existing?.importance ?: "standard") }
+    var evalMode by remember { mutableStateOf(existing?.evalMode ?: "weekly_budget") }
+    var weeklyTargetText by remember {
+        mutableStateOf(if ((existing?.weeklyTarget ?: 0) > 0) existing!!.weeklyTarget.toString() else "")
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1622,17 +1680,41 @@ private fun CounterEditorDialog(
                     selectedKey = timeCategory,
                     onSelect = { timeCategory = it },
                 )
+                Text("Importance tier", color = DSColors.Muted, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TogglePill("Core", importance == "core", DSColors.Accent, { importance = "core" }, Modifier.weight(1f))
+                    TogglePill("Standard", importance == "standard", DSColors.Green, { importance = "standard" }, Modifier.weight(1f))
+                    TogglePill("Optional", importance == "optional", DSColors.Muted, { importance = "optional" }, Modifier.weight(1f))
+                }
+                Text("7-day evaluation mode", color = DSColors.Muted, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TogglePill("Weekly avg", evalMode == "weekly_budget", DSColors.Amber, { evalMode = "weekly_budget" }, Modifier.weight(1f))
+                    TogglePill("Daily strict", evalMode == "daily_strict", DSColors.Accent, { evalMode = "daily_strict" }, Modifier.weight(1f))
+                    TogglePill("Flexible", evalMode == "flexible", DSColors.Muted, { evalMode = "flexible" }, Modifier.weight(1f))
+                }
+                if (evalMode == "weekly_budget" && direction == "min") {
+                    OutlinedTextField(
+                        value = weeklyTargetText,
+                        onValueChange = { weeklyTargetText = it },
+                        label = { Text("Custom weekly target (0 = 7× daily)") },
+                        placeholder = { Text("e.g. 900 for 5×180m Work") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         },
         confirmButton = {
             Button(
                 onClick = {
                     val target = targetText.trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
+                    val weekly = weeklyTargetText.trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
                     val quick = quickText.split(",")
                         .mapNotNull { it.trim().toIntOrNull() }
                         .filter { it != 0 }
                         .ifEmpty { listOf(1, 5, 10) }
-                    onSave(name, unit, target, direction, quick, pinned, timeCategory)
+                    onSave(name, unit, target, direction, quick, pinned, timeCategory, importance, evalMode, weekly)
                 },
                 enabled = name.isNotBlank(),
             ) {

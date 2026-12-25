@@ -66,6 +66,9 @@ import app.dayshift.data.ActiveTimer
 import app.dayshift.data.ActivityCategory
 import app.dayshift.data.DayShiftJson
 import app.dayshift.data.DayTimeSummary
+import app.dayshift.data.Evaluation
+import app.dayshift.data.ScorecardItem
+import app.dayshift.data.ScorecardResponse
 import app.dayshift.data.TimeBreakdownItem
 import kotlinx.coroutines.delay
 import java.time.LocalDate
@@ -96,6 +99,60 @@ object TimeColors {
 
     fun forKey(key: String?): Color =
         ActivityCategory.of(key)?.let { forCategory(it) } ?: DSColors.Muted
+
+    fun forEvalStatus(status: String): Color = when (status) {
+        "good" -> DSColors.Green
+        "warn" -> DSColors.Amber
+        "bad" -> DSColors.Red
+        else -> DSColors.Muted
+    }
+}
+
+@Composable
+fun EvaluationBadge(
+    evaluation: Evaluation?,
+    showImportance: Boolean = true,
+) {
+    if (evaluation == null) return
+    val showLabel = evaluation.label.isNotBlank() && (evaluation.status != "flexible" || evaluation.mode == "weekly_volume")
+    val showCore = showImportance && evaluation.importance == "core"
+    if (!showLabel && !showCore) return
+
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (showCore) {
+            Surface(
+                color = DSColors.Accent.copy(alpha = 0.16f),
+                shape = RoundedCornerShape(5.dp),
+            ) {
+                Text(
+                    "CORE",
+                    color = DSColors.Accent,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                )
+            }
+        }
+        if (showLabel) {
+            val c = TimeColors.forEvalStatus(evaluation.status)
+            Surface(
+                color = c.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(5.dp),
+                border = BorderStroke(1.dp, c.copy(alpha = 0.35f)),
+            ) {
+                Text(
+                    evaluation.label,
+                    color = c,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -649,6 +706,7 @@ fun TimeGraphsScreen(
     onClose: () -> Unit,
     onLogTime: () -> Unit,
 ) {
+    var activeTab by remember { mutableIntStateOf(0) } // 0 = Time Graphs, 1 = Weekly Scorecard
     var selectedRange by remember { mutableIntStateOf(vm.timeStatsDays) }
     var baselineHours by remember { mutableIntStateOf(16) } // 16h awake or 24h full day
     var selectedDayIndex by remember { mutableIntStateOf(-1) }
@@ -656,6 +714,9 @@ fun TimeGraphsScreen(
     LaunchedEffect(selectedRange) {
         vm.loadTimeStats(selectedRange)
         selectedDayIndex = -1
+    }
+    LaunchedEffect(activeTab) {
+        if (activeTab == 1) vm.loadScorecard()
     }
 
     val stats = vm.timeStats
@@ -703,41 +764,115 @@ fun TimeGraphsScreen(
                     }
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        "Time & Graphs",
+                        if (activeTab == 0) "Time & Graphs" else "Weekly Scorecard",
                         color = DSColors.Text,
-                        fontSize = 20.sp,
+                        fontSize = 19.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.weight(1f),
                     )
-                    Surface(
-                        color = DSColors.Accent.copy(alpha = 0.18f),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, DSColors.Accent.copy(alpha = 0.5f)),
-                        modifier = Modifier.clickable(onClick = onLogTime),
-                    ) {
-                        Text(
-                            "+ Time",
-                            color = DSColors.Accent,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                        )
+                    if (activeTab == 0) {
+                        Surface(
+                            color = DSColors.Accent.copy(alpha = 0.18f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, DSColors.Accent.copy(alpha = 0.5f)),
+                            modifier = Modifier.clickable(onClick = onLogTime),
+                        ) {
+                            Text(
+                                "+ Time",
+                                color = DSColors.Accent,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            )
+                        }
+                        Spacer(Modifier.width(6.dp))
                     }
-                    Spacer(Modifier.width(6.dp))
                     Surface(
                         color = DSColors.CardElevated,
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(1.dp, DSColors.Border),
-                        modifier = Modifier.clickable { vm.loadTimeStats(selectedRange) },
+                        modifier = Modifier.clickable {
+                            if (activeTab == 0) vm.loadTimeStats(selectedRange) else vm.loadScorecard()
+                        },
                     ) {
+                        val busy = if (activeTab == 0) vm.isLoadingTimeStats else vm.isLoadingScorecard
                         Text(
-                            if (vm.isLoadingTimeStats) "…" else "↻",
+                            if (busy) "…" else "↻",
                             color = DSColors.Text,
                             fontSize = 14.sp,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                         )
                     }
                 }
+            }
+
+            // Tab switcher: Time Graphs | Weekly Scorecard
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf(0 to "Time Graphs", 1 to "Weekly Scorecard").forEach { (idx, title) ->
+                        val active = activeTab == idx
+                        Surface(
+                            color = if (active) DSColors.Accent.copy(alpha = 0.2f) else DSColors.Card,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, if (active) DSColors.Accent else DSColors.Border),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { activeTab = idx },
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    title,
+                                    color = if (active) DSColors.Accent else DSColors.Muted,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (activeTab == 1) {
+                val sc = vm.scorecard
+                if (sc == null && vm.isLoadingScorecard) {
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 48.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CircularProgressIndicator(color = DSColors.Accent)
+                        }
+                    }
+                } else if (sc != null) {
+                    item { ScorecardOverviewCard(sc) }
+                    val tiers = listOf(
+                        Triple("core", "CORE (3× weight)", DSColors.Accent),
+                        Triple("standard", "STANDARD (2× weight)", DSColors.Text),
+                        Triple("optional", "OPTIONAL / FLEXIBLE", DSColors.Muted),
+                    )
+                    tiers.forEach { (tierKey, tierLabel, tierColor) ->
+                        val tierItems = sc.items.filter { it.evaluation.importance == tierKey }
+                        if (tierItems.isNotEmpty()) {
+                            item(key = "tier_$tierKey") {
+                                ScorecardTierCard(
+                                    title = tierLabel,
+                                    titleColor = tierColor,
+                                    items = tierItems,
+                                )
+                            }
+                        }
+                    }
+                    item { Spacer(Modifier.height(36.dp)) }
+                }
+                return@LazyColumn
             }
 
             // Range + day baseline selectors
@@ -1437,3 +1572,177 @@ private fun shortDayLabel(isoDate: String, useWeekday: Boolean): String = runCat
     if (useWeekday) d.format(DateTimeFormatter.ofPattern("EEE", Locale.US))
     else d.format(DateTimeFormatter.ofPattern("d", Locale.US))
 }.getOrDefault(isoDate.takeLast(2))
+
+@Composable
+private fun ScorecardOverviewCard(sc: ScorecardResponse) {
+    val score = sc.overallScore
+    val ringColor = when {
+        score == null -> DSColors.Muted
+        score >= 80 -> DSColors.Green
+        score >= 55 -> DSColors.Amber
+        else -> DSColors.Red
+    }
+    Card(
+        colors = CardDefaults.cardColors(containerColor = DSColors.Card),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, DSColors.Border),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Box(modifier = Modifier.size(92.dp), contentAlignment = Alignment.Center) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val strokeW = 10.dp.toPx()
+                    val inset = strokeW / 2f
+                    val arcSize = Size(size.width - strokeW, size.height - strokeW)
+                    val topLeft = Offset(inset, inset)
+                    drawArc(
+                        color = TimeColors.Unlogged,
+                        startAngle = 0f,
+                        sweepAngle = 360f,
+                        useCenter = false,
+                        topLeft = topLeft,
+                        size = arcSize,
+                        style = Stroke(width = strokeW),
+                    )
+                    if (score != null && score > 0) {
+                        drawArc(
+                            color = ringColor,
+                            startAngle = -90f,
+                            sweepAngle = (score.coerceIn(0, 100) / 100f) * 360f,
+                            useCenter = false,
+                            topLeft = topLeft,
+                            size = arcSize,
+                            style = Stroke(width = strokeW, cap = StrokeCap.Round),
+                        )
+                    }
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        score?.toString() ?: "—",
+                        color = ringColor,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text("7d score", color = DSColors.Muted, fontSize = 9.sp)
+                }
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Text("Rolling 7-Day Health", color = DSColors.Text, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    buildString {
+                        append("Core: ${sc.coreScore?.let { "$it%" } ?: "—"}")
+                        append("  ·  Standard: ${sc.standardScore?.let { "$it%" } ?: "—"}")
+                    },
+                    color = DSColors.Muted,
+                    fontSize = 12.sp,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("✓ ${sc.goodCount}", color = DSColors.Green, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text("⚠ ${sc.warnCount}", color = DSColors.Amber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text("✗ ${sc.badCount}", color = DSColors.Red, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text("~ ${sc.flexibleCount}", color = DSColors.Muted, fontSize = 12.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScorecardTierCard(
+    title: String,
+    titleColor: Color,
+    items: List<ScorecardItem>,
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = DSColors.Card),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, DSColors.Border),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(title, color = titleColor, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            items.forEachIndexed { idx, item ->
+                if (idx > 0) HorizontalDivider(color = DSColors.Border.copy(alpha = 0.6f))
+                val ev = item.evaluation
+                val c = TimeColors.forEvalStatus(ev.status)
+                val modeTag = when (ev.mode) {
+                    "weekly_budget" -> "Weekly budget"
+                    "weekly_volume" -> "Weekly volume"
+                    "daily_strict" -> "Daily strict"
+                    "cadence" -> "Cadence"
+                    else -> "Flexible"
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                item.name,
+                                color = DSColors.Text,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                "$modeTag · ${ev.detail}",
+                                color = DSColors.Muted,
+                                fontSize = 11.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Surface(
+                            color = c.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(7.dp),
+                            border = BorderStroke(1.dp, c.copy(alpha = 0.4f)),
+                        ) {
+                            Text(
+                                ev.label.ifBlank { ev.status },
+                                color = c,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                    if (ev.score != null) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(TimeColors.Unlogged),
+                        ) {
+                            val frac = (ev.score.coerceIn(0, 100) / 100f)
+                            if (frac > 0f) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(frac)
+                                        .height(5.dp)
+                                        .clip(RoundedCornerShape(3.dp))
+                                        .background(c),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

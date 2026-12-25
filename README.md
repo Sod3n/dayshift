@@ -58,5 +58,6 @@ All `/api/*` endpoints require `Authorization: Bearer <DAYSHIFT_TOKEN>`:
 - `GET/POST /api/time`, `PATCH/DELETE /api/time/{id}` — activity time entries (`category`: `work`/`development`/`physical`/`maintenance`/`personal`/`leisure`, `duration_min`, optional `note`, `date`)
 - `POST /api/time/timer/start`, `POST /api/time/timer/stop` — live 1-tap activity timer (starting a new category automatically stops & logs the previous one)
 - `GET /api/time/stats?days=14` — multi-day activity time rollups (`productive_min` = Work + Dev + Physical + Maintenance; `personal_min` separate; `leisure_min` separate; plus linked `time_category` counters & timed tasks)
+- `GET /api/scorecard[?date=YYYY-MM-DD]` — rolling 7-day importance-weighted evaluation scorecard across tasks (`cadence`, `weekly_volume`, `flexible`) and counters (`weekly_budget`, `daily_strict`, `flexible`)
 - `GET/PATCH /api/settings` — `day_start_hour` (0..12), `timezone`
 - `GET /api/summary?days=7` — multi-day totals

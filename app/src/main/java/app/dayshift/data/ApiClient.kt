@@ -80,6 +80,9 @@ class ApiClient(
         put("min_gap_days", draft.minGapDays)
         put("max_per_week", draft.maxPerWeek)
         put("time_category", draft.timeCategory)
+        put("importance", draft.importance)
+        put("eval_mode", draft.evalMode)
+        put("weekly_target_min", draft.weeklyTargetMin)
         put("subtasks", subtasksJson(draft.subtasks))
     }
 
@@ -130,6 +133,9 @@ class ApiClient(
         quickAdds: List<Int>,
         pinned: Boolean,
         timeCategory: String = "",
+        importance: String = "standard",
+        evalMode: String = "weekly_budget",
+        weeklyTarget: Int = 0,
     ): CounterItem {
         val body = JSONObject().apply {
             put("name", name)
@@ -141,6 +147,9 @@ class ApiClient(
             put("quick_adds", arr)
             put("pinned", pinned)
             put("time_category", timeCategory)
+            put("importance", importance)
+            put("eval_mode", evalMode)
+            put("weekly_target", weeklyTarget)
         }
         return DayShiftJson.parseCounter(JSONObject(request("POST", "/api/counters", body)))
     }
@@ -154,6 +163,9 @@ class ApiClient(
         quickAdds: List<Int>,
         pinned: Boolean,
         timeCategory: String = "",
+        importance: String = "standard",
+        evalMode: String = "weekly_budget",
+        weeklyTarget: Int = 0,
     ): CounterItem {
         val body = JSONObject().apply {
             put("name", name)
@@ -165,6 +177,9 @@ class ApiClient(
             put("quick_adds", arr)
             put("pinned", pinned)
             put("time_category", timeCategory)
+            put("importance", importance)
+            put("eval_mode", evalMode)
+            put("weekly_target", weeklyTarget)
         }
         return DayShiftJson.parseCounter(JSONObject(request("PATCH", "/api/counters/$id", body)))
     }
@@ -246,6 +261,11 @@ class ApiClient(
 
     fun getTimeStats(days: Int = 14): TimeStatsResponse =
         DayShiftJson.parseTimeStats(request("GET", "/api/time/stats?days=$days"))
+
+    fun getScorecard(date: String? = null): ScorecardResponse {
+        val q = if (!date.isNullOrBlank()) "?date=$date" else ""
+        return DayShiftJson.parseScorecard(request("GET", "/api/scorecard$q"))
+    }
 
     fun updateSettings(dayStartHour: Int? = null, timezone: String? = null): AppSettings {
         val body = JSONObject().apply {
