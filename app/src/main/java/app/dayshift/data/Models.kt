@@ -292,13 +292,16 @@ data class TimeBreakdownItem(
 data class DayTimeSummary(
     val logicalDate: String = "",
     val byCategory: Map<String, Int> = ActivityCategory.entries.associate { it.key to 0 },
+    val targetByCategory: Map<String, Int> = ActivityCategory.entries.associate { it.key to 0 },
     val productiveMin: Int = 0,
     val personalMin: Int = 0,
     val leisureMin: Int = 0,
     val loggedMin: Int = 0,
+    val targetMin: Int = 0,
     val items: List<TimeBreakdownItem> = emptyList(),
 ) {
     fun minutesFor(cat: ActivityCategory): Int = byCategory[cat.key] ?: 0
+    fun targetFor(cat: ActivityCategory): Int = targetByCategory[cat.key] ?: 0
 }
 
 data class TimeStatsResponse(
@@ -353,6 +356,7 @@ data class DaySnapshot(
     val activeTimer: ActiveTimer? = null,
     val timeEntries: List<TimeEntry> = emptyList(),
     val timeSummary: DayTimeSummary = DayTimeSummary(),
+    val timeWeekSummary: DayTimeSummary = DayTimeSummary(),
     val upcomingCount: Int = 0,
 ) {
     val pinnedCounters: List<CounterItem> get() = counters.filter { it.pinned }
@@ -513,8 +517,11 @@ object DayShiftJson {
         if (obj == null) return DayTimeSummary()
         val byCatObj = obj.optJSONObject("by_category")
         val byCat = linkedMapOf<String, Int>()
+        val targetCatObj = obj.optJSONObject("target_by_category")
+        val targetByCat = linkedMapOf<String, Int>()
         ActivityCategory.entries.forEach { c ->
             byCat[c.key] = byCatObj?.optInt(c.key, 0)?.coerceAtLeast(0) ?: 0
+            targetByCat[c.key] = targetCatObj?.optInt(c.key, 0)?.coerceAtLeast(0) ?: 0
         }
         val itemsArr = obj.optJSONArray("items") ?: JSONArray()
         val items = (0 until itemsArr.length()).mapNotNull { i ->
@@ -531,10 +538,12 @@ object DayShiftJson {
         return DayTimeSummary(
             logicalDate = obj.optString("logical_date", ""),
             byCategory = byCat,
+            targetByCategory = targetByCat,
             productiveMin = obj.optInt("productive_min", 0).coerceAtLeast(0),
             personalMin = obj.optInt("personal_min", 0).coerceAtLeast(0),
             leisureMin = obj.optInt("leisure_min", 0).coerceAtLeast(0),
             loggedMin = obj.optInt("logged_min", 0).coerceAtLeast(0),
+            targetMin = obj.optInt("target_min", 0).coerceAtLeast(0),
             items = items,
         )
     }
@@ -632,6 +641,7 @@ object DayShiftJson {
             activeTimer = parseActiveTimer(obj.optJSONObject("active_timer")),
             timeEntries = timeEntries,
             timeSummary = parseDayTimeSummary(obj.optJSONObject("time_summary")),
+            timeWeekSummary = parseDayTimeSummary(obj.optJSONObject("time_week_summary")),
             upcomingCount = obj.optInt("upcoming_count", 0),
         )
     }
@@ -815,7 +825,27 @@ object DayShiftJson {
                 .put("personal_min", ts.personalMin)
                 .put("leisure_min", ts.leisureMin)
                 .put("logged_min", ts.loggedMin)
+                .put("target_min", ts.targetMin)
                 .put("items", tsItems),
+        )
+        val tws = snapshot.timeWeekSummary
+        val weekByCatObj = JSONObject()
+        val weekTargetByCatObj = JSONObject()
+        ActivityCategory.entries.forEach { c ->
+            weekByCatObj.put(c.key, tws.minutesFor(c))
+            weekTargetByCatObj.put(c.key, tws.targetFor(c))
+        }
+        root.put(
+            "time_week_summary",
+            JSONObject()
+                .put("logical_date", tws.logicalDate)
+                .put("by_category", weekByCatObj)
+                .put("target_by_category", weekTargetByCatObj)
+                .put("productive_min", tws.productiveMin)
+                .put("personal_min", tws.personalMin)
+                .put("leisure_min", tws.leisureMin)
+                .put("logged_min", tws.loggedMin)
+                .put("target_min", tws.targetMin),
         )
         return root.toString()
     }

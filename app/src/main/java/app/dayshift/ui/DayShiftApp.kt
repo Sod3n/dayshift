@@ -527,6 +527,7 @@ private fun TodayScreen(
                     QuickLogCard(
                         logs = snap.logs,
                         timeSummary = snap.timeSummary,
+                        weekSummary = snap.timeWeekSummary,
                         activeTimer = snap.activeTimer,
                         timezone = snap.settings.timezone,
                         onAdd = onAddLog,
@@ -2073,6 +2074,7 @@ private fun LogCounterDialog(
 private fun QuickLogCard(
     logs: List<DayLogEntry>,
     timeSummary: DayTimeSummary,
+    weekSummary: DayTimeSummary,
     activeTimer: ActiveTimer?,
     timezone: String,
     onAdd: () -> Unit,
@@ -2084,6 +2086,15 @@ private fun QuickLogCard(
 ) {
     val awakeMin = 16 * 60
     val gapMin = (awakeMin - timeSummary.loggedMin).coerceAtLeast(0)
+    val effWeekTarget = weekSummary.targetMin
+    val weekProdFrac = if (effWeekTarget > 0) (weekSummary.productiveMin.toFloat() / effWeekTarget.toFloat()).coerceIn(0f, 1f) else 0f
+    val weekProdPct = if (effWeekTarget > 0) ((weekSummary.productiveMin * 100f) / effWeekTarget.toFloat()).toInt() else 0
+    val weekProdColor = when {
+        effWeekTarget <= 0 -> TimeColors.Productive
+        weekProdPct >= 85 -> DSColors.Green
+        weekProdPct >= 55 -> DSColors.Amber
+        else -> DSColors.Accent
+    }
     Card(
         colors = CardDefaults.cardColors(containerColor = DSColors.Card),
         shape = RoundedCornerShape(18.dp),
@@ -2105,7 +2116,7 @@ private fun QuickLogCard(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        "Logged ${DayShiftJson.formatDurationOrZero(timeSummary.loggedMin)} · Gap ${DayShiftJson.formatDurationOrZero(gapMin)} (16h)",
+                        "Today ${DayShiftJson.formatDurationOrZero(timeSummary.loggedMin)} · Gap ${DayShiftJson.formatDurationOrZero(gapMin)} (16h)",
                         color = DSColors.Muted,
                         fontSize = 11.sp,
                     )
@@ -2139,7 +2150,7 @@ private fun QuickLogCard(
                 }
             }
 
-            // Automatic day time progress bar (calculated from Quick Logs + Work counter + timed tasks)
+            // Today's stacked bar (Productive + Personal + Leisure vs Unlogged Gap)
             StackedDayProgressBar(summary = timeSummary, baselineMin = awakeMin)
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -2148,6 +2159,97 @@ private fun QuickLogCard(
                 BucketMicroStat("Prod", timeSummary.productiveMin, TimeColors.Productive)
                 BucketMicroStat("Leisure", timeSummary.leisureMin, TimeColors.Leisure)
                 BucketMicroStat("Personal", timeSummary.personalMin, TimeColors.Personal)
+            }
+
+            // Rolling 7-day Productive vs Target + compact 6-category 7d totals
+            Surface(
+                color = DSColors.CardElevated.copy(alpha = 0.65f),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, DSColors.Border),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenGraphs),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "7d Productive",
+                            color = DSColors.Muted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            if (effWeekTarget > 0) {
+                                "${DayShiftJson.formatDurationOrZero(weekSummary.productiveMin)} / ${DayShiftJson.formatDuration(effWeekTarget)} ($weekProdPct%)"
+                            } else {
+                                DayShiftJson.formatDurationOrZero(weekSummary.productiveMin)
+                            },
+                            color = weekProdColor,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                    if (effWeekTarget > 0) {
+                        LinearProgressIndicator(
+                            progress = { weekProdFrac },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(3.dp)),
+                            color = weekProdColor,
+                            trackColor = TimeColors.Unlogged,
+                        )
+                    }
+                    ActivityCategory.entries.chunked(3).forEach { rowCats ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            rowCats.forEach { cat ->
+                                val c = TimeColors.forCategory(cat)
+                                val mins = weekSummary.minutesFor(cat)
+                                val tgt = weekSummary.targetFor(cat)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(c),
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            cat.shortLabel,
+                                            color = DSColors.Muted,
+                                            fontSize = 10.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Text(
+                                        if (tgt > 0) {
+                                            "${DayShiftJson.formatDurationOrZero(mins)}/${DayShiftJson.formatDuration(tgt)}"
+                                        } else {
+                                            DayShiftJson.formatDurationOrZero(mins)
+                                        },
+                                        color = if (mins > 0) DSColors.Text else DSColors.Muted.copy(alpha = 0.6f),
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Optional 1-tap live timer (stops directly into Activity Log)

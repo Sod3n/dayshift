@@ -78,7 +78,7 @@ class DayShiftApiTests(unittest.TestCase):
         status, body = self._req("GET", "/health", auth=False)
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
-        self.assertEqual(body["api_version"], 12)
+        self.assertEqual(body["api_version"], 13)
 
         status, _ = self._req("GET", "/api/today", auth=False)
         self.assertEqual(status, 401)
@@ -552,6 +552,10 @@ class DayShiftApiTests(unittest.TestCase):
         self.assertEqual(ts["personal_min"], 60)
         self.assertEqual(ts["leisure_min"], 145)
         self.assertEqual(ts["logged_min"], 395)
+        self.assertEqual(today["time_week_summary"]["productive_min"], 190)
+        # Work counter target = 180/d * 7 = 1260 min; gym has default_duration_min=0 -> target_min = 1260
+        self.assertEqual(today["time_week_summary"]["target_by_category"]["work"], 1260)
+        self.assertEqual(today["time_week_summary"]["target_min"], 1260)
         self.assertEqual(len(today["time_entries"]), 4)
 
         # Edit and delete a time entry

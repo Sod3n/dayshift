@@ -43,7 +43,7 @@ MAX_LOG_TEXT_LEN = 2000
 MAX_LOG_TAG_LEN = 40
 MAX_TIME_NOTE_LEN = 200
 RECENT_DAYS = 28
-API_VERSION = 12
+API_VERSION = 13
 # Activity time categories: first 4 count as "productive"; personal is separate (not productive);
 # leisure is tracked separately.
 TIME_CATEGORIES = ("work", "development", "physical", "maintenance", "personal", "leisure")
@@ -1826,6 +1826,56 @@ class DayShiftStore:
             "days": day_list,
         }
 
+    def _compute_weekly_category_targets(self) -> dict[str, int]:
+        """Derives weekly minute targets per category directly from active non-flexible tasks & minute counters."""
+        targets = {c: 0 for c in TIME_CATEGORIES}
+        with self._lock:
+            c_rows = self._conn.execute(
+                "SELECT time_category, unit, direction, target, weekly_target, eval_mode "
+                "FROM counters WHERE archived = 0 AND time_category != ''"
+            ).fetchall()
+            t_rows = self._conn.execute(
+                "SELECT time_category, repeat_rule, repeat_days, min_gap_days, max_per_week, "
+                "default_duration_min, eval_mode, weekly_target_min "
+                "FROM tasks WHERE archived = 0 AND repeat_rule != 'none' AND time_category != ''"
+            ).fetchall()
+
+        for r in c_rows:
+            cat = TIME_CATEGORY_ALIASES.get(str(r["time_category"] or "").strip().lower())
+            if not cat or r["eval_mode"] == "flexible":
+                continue
+            if r["direction"] != "min" or str(r["unit"] or "").strip().lower() != "min":
+                continue
+            wt = int(r["weekly_target"] or 0)
+            daily = int(r["target"] or 0)
+            targets[cat] += wt if wt > 0 else daily * 7
+
+        for r in t_rows:
+            cat = TIME_CATEGORY_ALIASES.get(str(r["time_category"] or "").strip().lower())
+            if not cat or r["eval_mode"] == "flexible":
+                continue
+            if r["eval_mode"] == "weekly_volume":
+                wt = int(r["weekly_target_min"] or 0)
+                targets[cat] += wt if wt > 0 else 60
+            else:
+                dur = int(r["default_duration_min"] or 0)
+                if dur <= 0:
+                    continue
+                max_w = int(r["max_per_week"] or 0)
+                min_g = int(r["min_gap_days"] or 0)
+                if max_w > 0:
+                    per_wk = max_w
+                elif min_g > 0:
+                    per_wk = max(1, 7 // (min_g + 1))
+                elif r["repeat_rule"] == "daily":
+                    per_wk = 7
+                else:
+                    rdays = self._parse_repeat_days(r["repeat_days"])
+                    per_wk = len(rdays) if rdays else 7
+                targets[cat] += per_wk * dur
+
+        return targets
+
     def get_today(self, date_override: str | None = None) -> dict[str, Any]:
         settings = self.get_settings()
         info = compute_logical_day(self._now(), settings["timezone"], settings["day_start_hour"])
@@ -1892,7 +1942,25 @@ class DayShiftStore:
         counters = self.get_counters(target_str)
         logs = self.get_logs(target_str)
         time_entries = self.get_time_entries(target_str)
-        time_summary = self._compute_time_breakdown_range(target_str, target_str, include_items=True)[target_str]
+        week_start_str = (target_date - timedelta(days=6)).isoformat()
+        week_range = self._compute_time_breakdown_range(week_start_str, target_str, include_items=True)
+        time_summary = week_range[target_str]
+        week_by_cat = {c: sum(d["by_category"][c] for d in week_range.values()) for c in TIME_CATEGORIES}
+        week_targets = self._compute_weekly_category_targets()
+        week_prod_target = sum(week_targets[c] for c in PRODUCTIVE_TIME_CATEGORIES)
+        week_prod = sum(d["productive_min"] for d in week_range.values())
+        week_pers = sum(d["personal_min"] for d in week_range.values())
+        week_leis = sum(d["leisure_min"] for d in week_range.values())
+        time_week_summary = {
+            "logical_date": target_str,
+            "by_category": week_by_cat,
+            "target_by_category": week_targets,
+            "productive_min": week_prod,
+            "personal_min": week_pers,
+            "leisure_min": week_leis,
+            "logged_min": week_prod + week_pers + week_leis,
+            "target_min": week_prod_target,
+        }
         return {
             "logical_date": target_str,
             "current_logical_date": info.logical_date_str,
@@ -1907,6 +1975,7 @@ class DayShiftStore:
             "active_timer": self.get_active_timer(),
             "time_entries": time_entries,
             "time_summary": time_summary,
+            "time_week_summary": time_week_summary,
             "upcoming_count": upcoming_count,
         }
 
