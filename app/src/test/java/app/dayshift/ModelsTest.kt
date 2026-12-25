@@ -343,19 +343,20 @@ class ModelsTest {
             evalMode = "weekly_volume",
             evaluation = app.dayshift.data.Evaluation(importance = "core", mode = "weekly_volume", status = "bad"),
         )
-        val metVolume = TaskItem(
-            id = "b", title = "Art", isRecurring = true, importance = "core",
+        val onTrackStd = TaskItem(
+            id = "b", title = "Art", isRecurring = true, importance = "standard",
             evalMode = "weekly_volume",
-            evaluation = app.dayshift.data.Evaluation(importance = "core", mode = "weekly_volume", status = "good"),
+            evaluation = app.dayshift.data.Evaluation(importance = "standard", mode = "weekly_volume", status = "good"),
         )
         val flex = TaskItem(
             id = "c", title = "Clean room", isRecurring = true, importance = "optional",
             evalMode = "flexible",
         )
         val done = TaskItem(id = "d", title = "Skin care", isRecurring = true, completed = true)
-        val groups = app.dayshift.data.groupTasksByFocus(listOf(done, flex, metVolume, behindCore))
+        val groups = app.dayshift.data.groupTasksByFocus(listOf(done, flex, onTrackStd, behindCore))
         assertEquals(listOf("MEXT"), groups.first { it.tier == app.dayshift.data.FocusTier.PUSH }.tasks.map { it.title })
-        assertEquals(listOf("Art", "Clean room"), groups.first { it.tier == app.dayshift.data.FocusTier.DELAY }.tasks.map { it.title })
+        assertEquals(listOf("Art"), groups.first { it.tier == app.dayshift.data.FocusTier.TODAY }.tasks.map { it.title })
+        assertEquals(listOf("Clean room"), groups.first { it.tier == app.dayshift.data.FocusTier.DELAY }.tasks.map { it.title })
         assertEquals(listOf("Skin care"), groups.first { it.tier == app.dayshift.data.FocusTier.DONE }.tasks.map { it.title })
     }
 

@@ -634,8 +634,8 @@ class DayShiftApiTests(unittest.TestCase):
         _, cal_bad_now = self._req("GET", f"/api/counters/{cal_bad['id']}")
         self.assertEqual(cal_bad_now["evaluation"]["status"], "bad")
 
-        # 2) Drawing (weekly_volume): 3h (180m) on one day + skipping others -> GOOD
-        _, art_good = self._req(
+        # 2) Drawing (weekly_volume): 3h (180m) on one day + skipping next day -> WARN ("less bad", not green)
+        _, art_warn = self._req(
             "POST",
             "/api/tasks",
             {
@@ -643,11 +643,18 @@ class DayShiftApiTests(unittest.TestCase):
                 "repeat_rule": "daily",
                 "importance": "standard",
                 "eval_mode": "weekly_volume",
-                "weekly_target_min": 180,
+                "default_duration_min": 15,
             },
         )
-        self._req("POST", f"/api/tasks/{art_good['id']}/toggle", {"date": "2026-12-14", "duration_min": 180})
-        _, art_good_now = self._req("GET", f"/api/tasks/{art_good['id']}")
+        self._req("POST", f"/api/tasks/{art_warn['id']}/toggle", {"date": "2026-12-14", "duration_min": 180})
+        _, art_warn_now = self._req("GET", f"/api/tasks/{art_warn['id']}")
+        self.assertEqual(art_warn_now["evaluation"]["status"], "warn")
+        self.assertGreaterEqual(art_warn_now["evaluation"]["score"], 50)
+        self.assertLess(art_warn_now["evaluation"]["score"], 80)
+
+        # Doing it on both Dec 14 and Dec 15 -> GOOD
+        self._req("POST", f"/api/tasks/{art_warn['id']}/toggle", {"date": "2026-12-15", "duration_min": 15})
+        _, art_good_now = self._req("GET", f"/api/tasks/{art_warn['id']}")
         self.assertEqual(art_good_now["evaluation"]["status"], "good")
         self.assertEqual(art_good_now["evaluation"]["score"], 100)
 

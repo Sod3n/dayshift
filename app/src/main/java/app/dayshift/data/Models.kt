@@ -85,7 +85,6 @@ fun taskFocusTier(task: TaskItem): FocusTier {
     if (task.isWaiting) return FocusTier.DELAY
     val ev = task.evaluation
     if (task.evalMode == "flexible" || task.importance == "optional") return FocusTier.DELAY
-    if (task.evalMode == "weekly_volume" && ev?.status == "good") return FocusTier.DELAY
     if (ev?.status == "bad" || ev?.status == "warn") return FocusTier.PUSH
     if (task.importance == "core" || task.priority >= 2) return FocusTier.PUSH
     return FocusTier.TODAY

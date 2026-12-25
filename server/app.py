@@ -810,6 +810,18 @@ class DayShiftStore:
             pass
         return []
 
+    def _scheduled_days_per_week(self, row: sqlite3.Row) -> int:
+        max_w = int(row["max_per_week"] or 0)
+        min_g = int(row["min_gap_days"] or 0)
+        if max_w > 0:
+            return max_w
+        if min_g > 0:
+            return max(1, 7 // (min_g + 1))
+        if row["repeat_rule"] == "daily":
+            return 7
+        rdays = self._parse_repeat_days(row["repeat_days"])
+        return len(rdays) if rdays else 7
+
     def _evaluate_task(self, row: sqlite3.Row, target_date: date, today_date: date) -> dict[str, Any]:
         """Rolling 7-day evaluation of a task based on its eval_mode (cadence / weekly_volume / flexible)."""
         importance = row["importance"] if row["importance"] in VALID_IMPORTANCE else "standard"
@@ -862,23 +874,7 @@ class DayShiftStore:
                 "target_7d": 0,
             }
 
-        if mode == "weekly_volume":
-            raw_target = weekly_target_min if weekly_target_min > 0 else 60
-            eff_target = max(15, round(raw_target * active_days / 7.0)) if active_days < 7 else raw_target
-            score = min(100, round(total_min * 100 / eff_target))
-            status = "good" if score >= 85 else ("warn" if score >= 50 else "bad")
-            return {
-                "importance": importance,
-                "mode": mode,
-                "status": status,
-                "score": score,
-                "label": f"7d: {format_compact_dur(total_min)}/{format_compact_dur(eff_target)}",
-                "detail": f"{total_min}/{eff_target} min over {active_days}d ({sessions} session{'s' if sessions != 1 else ''})",
-                "actual_7d": total_min,
-                "target_7d": eff_target,
-            }
-
-        # cadence mode
+        # Count expected scheduled days in the rolling window (don't penalize today before day ends)
         rdays = self._parse_repeat_days(row["repeat_days"])
         min_gap = int(row["min_gap_days"] or 0)
         max_week = int(row["max_per_week"] or 0)
@@ -896,6 +892,41 @@ class DayShiftStore:
                         expected += 1
                 cur += timedelta(days=1)
 
+        if mode == "weekly_volume":
+            # Derive weekly target from schedule * default_duration_min unless explicitly overridden
+            default_dur = int(row["default_duration_min"] or 0)
+            per_wk = self._scheduled_days_per_week(row)
+            if weekly_target_min > 0:
+                raw_target = weekly_target_min
+            elif default_dur > 0:
+                raw_target = per_wk * default_dur
+            else:
+                raw_target = 60
+            eff_target = max(15, round(raw_target * active_days / 7.0)) if active_days < 7 else raw_target
+            vol_score = min(100, round(total_min * 100 / eff_target))
+            if expected == 0:
+                cadence_score = 100
+            else:
+                cadence_score = min(100, round(sessions * 100 / expected))
+            # Blend volume (60%) + consistency (40%); skipping many days caps score below "good"
+            # so a big session + skipped days is amber ("less bad"), while 5m + skipped days is red ("bad").
+            score = round(0.6 * vol_score + 0.4 * cadence_score)
+            if expected >= 2 and cadence_score < 60:
+                score = min(score, 79)
+            status = "good" if score >= 80 else ("warn" if score >= 50 else "bad")
+            days_part = f"{sessions}/{expected}d" if expected > 0 else f"{sessions}d"
+            return {
+                "importance": importance,
+                "mode": mode,
+                "status": status,
+                "score": score,
+                "label": f"7d: {format_compact_dur(total_min)}/{format_compact_dur(eff_target)} · {days_part}",
+                "detail": f"{total_min}/{eff_target} min · {days_part} over {active_days}d",
+                "actual_7d": total_min,
+                "target_7d": eff_target,
+            }
+
+        # cadence mode
         if expected == 0:
             return {
                 "importance": importance,
@@ -2150,24 +2181,19 @@ class DayShiftStore:
             cat = self._resolve_category_key(r["time_category"], valid_keys)
             if not cat or r["eval_mode"] == "flexible":
                 continue
+            per_wk = self._scheduled_days_per_week(r)
+            dur = int(r["default_duration_min"] or 0)
             if r["eval_mode"] == "weekly_volume":
                 wt = int(r["weekly_target_min"] or 0)
-                targets[cat] += wt if wt > 0 else 60
+                if wt > 0:
+                    targets[cat] += wt
+                elif dur > 0:
+                    targets[cat] += per_wk * dur
+                else:
+                    targets[cat] += 60
             else:
-                dur = int(r["default_duration_min"] or 0)
                 if dur <= 0:
                     continue
-                max_w = int(r["max_per_week"] or 0)
-                min_g = int(r["min_gap_days"] or 0)
-                if max_w > 0:
-                    per_wk = max_w
-                elif min_g > 0:
-                    per_wk = max(1, 7 // (min_g + 1))
-                elif r["repeat_rule"] == "daily":
-                    per_wk = 7
-                else:
-                    rdays = self._parse_repeat_days(r["repeat_days"])
-                    per_wk = len(rdays) if rdays else 7
                 targets[cat] += per_wk * dur
 
         return targets
