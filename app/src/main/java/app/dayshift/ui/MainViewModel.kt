@@ -147,7 +147,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (it.id == task.id) {
                     it.copy(
                         completed = newCompleted,
-                        durationMin = if (newCompleted) it.durationMin else 0,
+                        durationMin = if (newCompleted) {
+                            if (it.durationMin > 0) it.durationMin else it.defaultDurationMin
+                        } else {
+                            0
+                        },
                     )
                 } else {
                     it

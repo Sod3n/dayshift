@@ -79,6 +79,7 @@ class ApiClient(
         put("time_of_day", draft.timeOfDay)
         put("min_gap_days", draft.minGapDays)
         put("max_per_week", draft.maxPerWeek)
+        put("default_duration_min", draft.defaultDurationMin)
         put("time_category", draft.timeCategory)
         put("importance", draft.importance)
         put("eval_mode", draft.evalMode)

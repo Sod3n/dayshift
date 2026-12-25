@@ -43,7 +43,7 @@ MAX_LOG_TEXT_LEN = 2000
 MAX_LOG_TAG_LEN = 40
 MAX_TIME_NOTE_LEN = 200
 RECENT_DAYS = 28
-API_VERSION = 10
+API_VERSION = 11
 # Activity time categories: first 4 count as "productive"; personal is separate (not productive);
 # leisure is tracked separately.
 TIME_CATEGORIES = ("work", "development", "physical", "maintenance", "personal", "leisure")
@@ -234,6 +234,7 @@ class DayShiftStore:
                 completed_date TEXT,
                 completed_at TEXT,
                 duration_min INTEGER NOT NULL DEFAULT 0,
+                default_duration_min INTEGER NOT NULL DEFAULT 0,
                 time_category TEXT NOT NULL DEFAULT '',
                 importance TEXT NOT NULL DEFAULT 'standard',
                 eval_mode TEXT NOT NULL DEFAULT 'cadence',
@@ -348,6 +349,8 @@ class DayShiftStore:
         # v1.4: optional per-task completion duration in minutes (0 = not logged)
         if "duration_min" not in cols:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN duration_min INTEGER NOT NULL DEFAULT 0")
+        if "default_duration_min" not in cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN default_duration_min INTEGER NOT NULL DEFAULT 0")
         # v1.5: optional activity time category on tasks and counters
         if "time_category" not in cols:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN time_category TEXT NOT NULL DEFAULT ''")
@@ -1034,6 +1037,7 @@ class DayShiftStore:
             "completed_date": target_date.isoformat() if (is_recurring and completed) else row["completed_date"],
             "completed_at": completed_at,
             "duration_min": duration_min,
+            "default_duration_min": int(row["default_duration_min"] or 0),
             "time_category": row["time_category"],
             "importance": row["importance"],
             "eval_mode": row["eval_mode"],
@@ -1957,6 +1961,7 @@ class DayShiftStore:
         if is_recurring:
             due_date = None
         sort_order = int(payload.get("sort_order", 0))
+        default_duration_min = self._int_field(payload, "default_duration_min", 0, 0, 1440)
         time_category = self._normalize_time_category(payload.get("time_category"), allow_empty=True)
         importance = str(payload.get("importance", "standard")).strip().lower() or "standard"
         if importance not in VALID_IMPORTANCE:
@@ -1974,14 +1979,14 @@ class DayShiftStore:
                 INSERT INTO tasks
                     (id, title, section, is_recurring, repeat_rule, repeat_days, list_name, priority,
                      time_of_day, min_gap_days, max_per_week,
-                     notes, due_date, sort_order, archived, time_category,
+                     notes, due_date, sort_order, archived, default_duration_min, time_category,
                      importance, eval_mode, weekly_target_min, created_at, updated_at)
-                VALUES (?, ?, 'general', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, 'general', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task_id, title, is_recurring, repeat_rule, json.dumps(repeat_days),
                     list_name, priority, time_of_day, min_gap, max_week,
-                    notes, due_date, sort_order, time_category,
+                    notes, due_date, sort_order, default_duration_min, time_category,
                     importance, eval_mode, weekly_target_min, now_iso, now_iso,
                 ),
             )
@@ -2031,6 +2036,9 @@ class DayShiftStore:
             archived = existing["archived"]
             if "archived" in payload:
                 archived = 1 if bool(payload["archived"]) else 0
+            default_duration_min = self._int_field(
+                payload, "default_duration_min", int(existing["default_duration_min"] or 0), 0, 1440
+            )
             time_category = existing["time_category"]
             if "time_category" in payload:
                 time_category = self._normalize_time_category(payload["time_category"], allow_empty=True)
@@ -2052,14 +2060,14 @@ class DayShiftStore:
                 UPDATE tasks
                 SET title = ?, section = 'general', is_recurring = ?, repeat_rule = ?, repeat_days = ?,
                     list_name = ?, priority = ?, time_of_day = ?, min_gap_days = ?, max_per_week = ?,
-                    notes = ?, due_date = ?, sort_order = ?, archived = ?, time_category = ?,
+                    notes = ?, due_date = ?, sort_order = ?, archived = ?, default_duration_min = ?, time_category = ?,
                     importance = ?, eval_mode = ?, weekly_target_min = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
                     title, is_recurring, repeat_rule, json.dumps(repeat_days),
                     list_name, priority, time_of_day, min_gap, max_week,
-                    notes, due_date, sort_order, archived, time_category,
+                    notes, due_date, sort_order, archived, default_duration_min, time_category,
                     importance, eval_mode, weekly_target_min, now_iso, task_id,
                 ),
             )
@@ -2255,6 +2263,7 @@ class DayShiftStore:
             if row is None:
                 return None
 
+            default_dur = int(row["default_duration_min"] or 0)
             if row["repeat_rule"] != "none":
                 existing = self._conn.execute(
                     "SELECT completed_at, duration_min FROM task_completions WHERE task_id = ? AND logical_date = ?",
@@ -2266,10 +2275,11 @@ class DayShiftStore:
                 else:
                     new_done = bool(desired_completed)
                 if new_done and not currently_done:
+                    eff_dur = duration_min if duration_min is not None else default_dur
                     self._conn.execute(
                         "INSERT INTO task_completions (task_id, logical_date, completed_at, duration_min) "
                         "VALUES (?, ?, ?, ?)",
-                        (task_id, target_str, now_iso, duration_min or 0),
+                        (task_id, target_str, now_iso, eff_dur),
                     )
                 elif new_done and currently_done and duration_min is not None:
                     self._conn.execute(
@@ -2297,7 +2307,11 @@ class DayShiftStore:
                 if new_done:
                     comp_date = row["completed_date"] or target_str
                     comp_at = row["completed_at"] or now_iso
-                    dur = duration_min if duration_min is not None else (int(row["duration_min"] or 0) if currently_done else 0)
+                    dur = (
+                        duration_min
+                        if duration_min is not None
+                        else (int(row["duration_min"] or 0) if currently_done else default_dur)
+                    )
                 else:
                     comp_date = None
                     comp_at = None

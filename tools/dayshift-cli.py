@@ -135,6 +135,8 @@ def main() -> None:
     p_add.add_argument("--importance", choices=["core", "standard", "optional"], default="standard")
     p_add.add_argument("--eval-mode", choices=["cadence", "weekly_volume", "flexible"], default="cadence")
     p_add.add_argument("--weekly-target-min", type=int, default=0, help="Weekly minutes target for weekly_volume mode")
+    p_add.add_argument("--default-min", dest="default_duration_min", type=int, default=0,
+                       help="Default minutes logged automatically on 1-tap tick (0 = none)")
 
     p_edit = sub.add_parser("edit-task", help="Edit a task")
     p_edit.add_argument("id")
@@ -156,6 +158,8 @@ def main() -> None:
     p_edit.add_argument("--importance", choices=["core", "standard", "optional"])
     p_edit.add_argument("--eval-mode", choices=["cadence", "weekly_volume", "flexible"])
     p_edit.add_argument("--weekly-target-min", type=int, help="Weekly minutes target for weekly_volume mode")
+    p_edit.add_argument("--default-min", dest="default_duration_min", type=int,
+                        help="Default minutes logged automatically on 1-tap tick (0 = none)")
 
     p_toggle = sub.add_parser("toggle", help="Toggle task completion (optionally with minutes spent)")
     p_toggle.add_argument("id")
@@ -299,6 +303,7 @@ def main() -> None:
             "importance": args.importance,
             "eval_mode": args.eval_mode,
             "weekly_target_min": args.weekly_target_min,
+            "default_duration_min": args.default_duration_min,
         }
         if args.days:
             body["repeat_days"] = parse_csv_ints(args.days)
@@ -337,6 +342,8 @@ def main() -> None:
             patch["eval_mode"] = args.eval_mode
         if args.weekly_target_min is not None:
             patch["weekly_target_min"] = args.weekly_target_min
+        if args.default_duration_min is not None:
+            patch["default_duration_min"] = args.default_duration_min
         res = api_call("PATCH", f"/api/tasks/{args.id}", patch)
     elif args.cmd == "toggle":
         body = {}

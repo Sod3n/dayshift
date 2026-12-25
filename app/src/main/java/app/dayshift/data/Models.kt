@@ -112,6 +112,7 @@ data class TaskItem(
     val completedAt: String? = null,
     /** Optional logged duration (minutes) for this task's completion on the shown day; 0 = not logged. */
     val durationMin: Int = 0,
+    val defaultDurationMin: Int = 0,
     val timeCategory: String = "",
     val importance: String = "standard", // "core", "standard", "optional"
     val evalMode: String = "cadence",    // "cadence", "weekly_volume", "flexible"
@@ -161,6 +162,7 @@ data class TaskDraft(
     val timeOfDay: String = "",
     val minGapDays: Int = 0,
     val maxPerWeek: Int = 0,
+    val defaultDurationMin: Int = 0,
     val timeCategory: String = "",
     val importance: String = "standard",
     val evalMode: String = "cadence",
@@ -417,6 +419,7 @@ object DayShiftJson {
             completed = obj.optBoolean("completed", false),
             completedAt = obj.optString("completed_at", "").takeIf { it.isNotEmpty() && !obj.isNull("completed_at") },
             durationMin = obj.optInt("duration_min", 0).coerceAtLeast(0),
+            defaultDurationMin = obj.optInt("default_duration_min", 0).coerceAtLeast(0),
             timeCategory = obj.optString("time_category", ""),
             importance = obj.optString("importance", "standard").ifBlank { "standard" },
             evalMode = obj.optString("eval_mode", "cadence").ifBlank { "cadence" },
@@ -717,6 +720,7 @@ object DayShiftJson {
             o.put("completed", t.completed)
             if (t.completedAt != null) o.put("completed_at", t.completedAt)
             o.put("duration_min", t.durationMin)
+            o.put("default_duration_min", t.defaultDurationMin)
             o.put("time_category", t.timeCategory)
             o.put("importance", t.importance)
             o.put("eval_mode", t.evalMode)

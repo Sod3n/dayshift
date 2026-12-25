@@ -106,7 +106,19 @@ class LocalStore(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_WIDGET_COUNTERS_FOLDED, value).apply()
 
     fun optimisticallyToggleTask(taskId: String): DaySnapshot? = updateWidgetSnapshot { snap ->
-        snap.copy(tasks = snap.tasks.map { t -> if (t.id == taskId) t.copy(completed = !t.completed) else t })
+        snap.copy(
+            tasks = snap.tasks.map { t ->
+                if (t.id == taskId) {
+                    val nextDone = !t.completed
+                    t.copy(
+                        completed = nextDone,
+                        durationMin = if (nextDone) (if (t.durationMin > 0) t.durationMin else t.defaultDurationMin) else 0,
+                    )
+                } else {
+                    t
+                }
+            }
+        )
     }
 
     fun optimisticallyToggleSubtask(taskId: String, subtaskId: String): DaySnapshot? = updateWidgetSnapshot { snap ->

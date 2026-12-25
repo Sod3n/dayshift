@@ -78,7 +78,7 @@ class DayShiftApiTests(unittest.TestCase):
         status, body = self._req("GET", "/health", auth=False)
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
-        self.assertEqual(body["api_version"], 10)
+        self.assertEqual(body["api_version"], 11)
 
         status, _ = self._req("GET", "/api/today", auth=False)
         self.assertEqual(status, 401)
@@ -682,6 +682,32 @@ class DayShiftApiTests(unittest.TestCase):
         # Core items come first, and bad before good within same tier
         self.assertEqual(sc["items"][0]["id"], cal_bad["id"])
         self.assertEqual(sc["items"][1]["id"], "calories")
+
+    def test_default_duration_applied_on_tick(self) -> None:
+        _, stretch = self._req(
+            "POST",
+            "/api/tasks",
+            {
+                "title": "Morning stretch",
+                "repeat_rule": "daily",
+                "default_duration_min": 10,
+                "time_category": "physical",
+            },
+        )
+        self.assertEqual(stretch["default_duration_min"], 10)
+        # Plain 1-tap tick applies default_duration_min automatically and feeds time stats
+        _, ticked = self._req("POST", f"/api/tasks/{stretch['id']}/toggle", {})
+        self.assertTrue(ticked["completed"])
+        self.assertEqual(ticked["duration_min"], 10)
+        _, stats = self._req("GET", "/api/time/stats?days=1")
+        self.assertEqual(stats["totals"]["by_category"]["physical"], 10)
+
+        # Explicit duration overrides default, and 0 clears it
+        _, overridden = self._req("POST", f"/api/tasks/{stretch['id']}/toggle", {"duration_min": 25})
+        self.assertEqual(overridden["duration_min"], 25)
+        _, cleared = self._req("POST", f"/api/tasks/{stretch['id']}/toggle", {"duration_min": 0})
+        self.assertTrue(cleared["completed"])
+        self.assertEqual(cleared["duration_min"], 0)
 
 
 if __name__ == "__main__":

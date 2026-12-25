@@ -1273,6 +1273,9 @@ private fun TaskEditorDialog(
     var timeOfDay by remember { mutableStateOf(existing?.timeOfDay ?: defaultTimeOfDay) }
     var minGapDays by remember { mutableIntStateOf(existing?.minGapDays ?: 0) }
     var maxPerWeek by remember { mutableIntStateOf(existing?.maxPerWeek ?: 0) }
+    var defaultDurationText by remember {
+        mutableStateOf(if ((existing?.defaultDurationMin ?: 0) > 0) existing!!.defaultDurationMin.toString() else "")
+    }
     var timeCategory by remember { mutableStateOf(existing?.timeCategory ?: "") }
     var importance by remember { mutableStateOf(existing?.importance ?: "standard") }
     var evalMode by remember { mutableStateOf(existing?.evalMode ?: "cadence") }
@@ -1381,6 +1384,41 @@ private fun TaskEditorDialog(
                     TogglePill("Med", priority == 2, DSColors.Amber, { priority = 2 }, Modifier.weight(1f))
                     TogglePill("High", priority == 3, DSColors.Red, { priority = 3 }, Modifier.weight(1f))
                 }
+                Text("Default time on 1-tap tick (optional)", color = DSColors.Muted, fontSize = 12.sp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    OutlinedTextField(
+                        value = defaultDurationText,
+                        onValueChange = { defaultDurationText = it },
+                        label = { Text("Minutes (0=off)") },
+                        placeholder = { Text("e.g. 10") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    listOf(5, 10, 15, 25, 30).forEach { mins ->
+                        val active = defaultDurationText.trim() == mins.toString()
+                        Surface(
+                            color = if (active) DSColors.Amber.copy(alpha = 0.2f) else DSColors.CardElevated,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, if (active) DSColors.Amber else DSColors.Border),
+                            modifier = Modifier.clickable {
+                                defaultDurationText = if (active) "" else mins.toString()
+                            },
+                        ) {
+                            Text(
+                                "${mins}m",
+                                color = if (active) DSColors.Amber else DSColors.Muted,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 7.dp),
+                            )
+                        }
+                    }
+                }
                 Text("Activity time category (for ⏱ graphs)", color = DSColors.Muted, fontSize = 12.sp)
                 TimeCategoryPickerRow(
                     selectedKey = timeCategory,
@@ -1431,6 +1469,7 @@ private fun TaskEditorDialog(
             Button(
                 onClick = {
                     val weeklyMin = weeklyTargetMinText.trim().toIntOrNull()?.coerceIn(0, 10080) ?: 0
+                    val defaultMin = defaultDurationText.trim().toIntOrNull()?.coerceIn(0, 1440) ?: 0
                     onSave(
                         TaskDraft(
                             title = title,
@@ -1443,6 +1482,7 @@ private fun TaskEditorDialog(
                             timeOfDay = timeOfDay,
                             minGapDays = if (repeatRule == "none") 0 else minGapDays,
                             maxPerWeek = if (repeatRule == "none") 0 else maxPerWeek,
+                            defaultDurationMin = defaultMin,
                             timeCategory = timeCategory,
                             importance = importance,
                             evalMode = if (repeatRule == "none") "flexible" else evalMode,
