@@ -14,6 +14,7 @@ import app.dayshift.data.LocalStore
 import app.dayshift.data.Subtask
 import app.dayshift.data.TaskDraft
 import app.dayshift.data.TaskItem
+import app.dayshift.data.TimeStatsResponse
 import app.dayshift.update.AppInstall
 import app.dayshift.update.AppUpdate
 import app.dayshift.widget.DayShiftWidgetProvider
@@ -52,6 +53,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var toastMessage by mutableStateOf<String?>(null)
         private set
     var updateState by mutableStateOf<UpdateState>(UpdateState.Idle)
+        private set
+    var timeStats by mutableStateOf<TimeStatsResponse?>(null)
+        private set
+    var timeStatsDays by mutableStateOf(14)
+        private set
+    var isLoadingTimeStats by mutableStateOf(false)
         private set
 
     init {
@@ -254,12 +261,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         direction: String,
         quickAdds: List<Int>,
         pinned: Boolean,
+        timeCategory: String = "",
     ) {
         if (name.isBlank()) return
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
                 runCatching {
-                    api().createCounter(name.trim(), unit.trim(), target, direction, quickAdds, pinned)
+                    api().createCounter(name.trim(), unit.trim(), target, direction, quickAdds, pinned, timeCategory)
                 }
             }
             res.onSuccess { refresh(selectedDate) }
@@ -275,12 +283,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         direction: String,
         quickAdds: List<Int>,
         pinned: Boolean,
+        timeCategory: String = "",
     ) {
         if (name.isBlank()) return
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
                 runCatching {
-                    api().updateCounter(id, name.trim(), unit.trim(), target, direction, quickAdds, pinned)
+                    api().updateCounter(id, name.trim(), unit.trim(), target, direction, quickAdds, pinned, timeCategory)
                 }
             }
             res.onSuccess { refresh(selectedDate) }
@@ -379,6 +388,64 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     errorMessage = err.message ?: "Failed to delete log"
                     refresh(selectedDate)
                 }
+        }
+    }
+
+    // Activity Time Tracking & Graphs
+    fun loadTimeStats(days: Int = timeStatsDays) {
+        if (!isConfigured) return
+        val clamped = days.coerceIn(1, 90)
+        timeStatsDays = clamped
+        viewModelScope.launch {
+            isLoadingTimeStats = true
+            val res = withContext(Dispatchers.IO) { runCatching { api().getTimeStats(clamped) } }
+            isLoadingTimeStats = false
+            res.onSuccess { timeStats = it }
+                .onFailure { err -> errorMessage = err.message ?: "Failed to load time graphs" }
+        }
+    }
+
+    fun addTimeEntry(category: String, durationMin: Int, note: String = "", dateOverride: String? = null) {
+        if (durationMin <= 0) return
+        val targetDate = dateOverride ?: selectedDate ?: snapshot?.logicalDate
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { api().createTimeEntry(category, durationMin.coerceIn(1, 1440), note.trim(), date = targetDate) }
+            }
+            res.onSuccess {
+                refresh(selectedDate)
+                if (timeStats != null) loadTimeStats(timeStatsDays)
+            }.onFailure { err -> errorMessage = err.message ?: "Failed to log time" }
+        }
+    }
+
+    fun deleteTimeEntry(id: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { runCatching { api().deleteTimeEntry(id) } }
+            res.onSuccess {
+                refresh(selectedDate)
+                if (timeStats != null) loadTimeStats(timeStatsDays)
+            }.onFailure { err -> errorMessage = err.message ?: "Failed to delete time entry" }
+        }
+    }
+
+    fun startTimer(category: String, note: String = "") {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { runCatching { api().startTimer(category, note.trim()) } }
+            res.onSuccess {
+                refresh(selectedDate)
+                if (timeStats != null) loadTimeStats(timeStatsDays)
+            }.onFailure { err -> errorMessage = err.message ?: "Failed to start timer" }
+        }
+    }
+
+    fun stopTimer(discard: Boolean = false) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { runCatching { api().stopTimer(discard = discard) } }
+            res.onSuccess {
+                refresh(selectedDate)
+                if (timeStats != null) loadTimeStats(timeStatsDays)
+            }.onFailure { err -> errorMessage = err.message ?: "Failed to stop timer" }
         }
     }
 

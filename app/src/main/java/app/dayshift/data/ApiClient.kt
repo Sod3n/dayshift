@@ -79,6 +79,7 @@ class ApiClient(
         put("time_of_day", draft.timeOfDay)
         put("min_gap_days", draft.minGapDays)
         put("max_per_week", draft.maxPerWeek)
+        put("time_category", draft.timeCategory)
         put("subtasks", subtasksJson(draft.subtasks))
     }
 
@@ -128,6 +129,7 @@ class ApiClient(
         direction: String,
         quickAdds: List<Int>,
         pinned: Boolean,
+        timeCategory: String = "",
     ): CounterItem {
         val body = JSONObject().apply {
             put("name", name)
@@ -138,6 +140,7 @@ class ApiClient(
             quickAdds.forEach { arr.put(it) }
             put("quick_adds", arr)
             put("pinned", pinned)
+            put("time_category", timeCategory)
         }
         return DayShiftJson.parseCounter(JSONObject(request("POST", "/api/counters", body)))
     }
@@ -150,6 +153,7 @@ class ApiClient(
         direction: String,
         quickAdds: List<Int>,
         pinned: Boolean,
+        timeCategory: String = "",
     ): CounterItem {
         val body = JSONObject().apply {
             put("name", name)
@@ -160,6 +164,7 @@ class ApiClient(
             quickAdds.forEach { arr.put(it) }
             put("quick_adds", arr)
             put("pinned", pinned)
+            put("time_category", timeCategory)
         }
         return DayShiftJson.parseCounter(JSONObject(request("PATCH", "/api/counters/$id", body)))
     }
@@ -206,6 +211,41 @@ class ApiClient(
     fun deleteLog(id: String) {
         request("DELETE", "/api/logs/$id")
     }
+
+    // Activity Time Tracking & Live Timer
+    fun createTimeEntry(category: String, durationMin: Int, note: String = "", date: String? = null): TimeEntry {
+        val body = JSONObject().apply {
+            put("category", category)
+            put("duration_min", durationMin)
+            if (note.isNotBlank()) put("note", note)
+            if (!date.isNullOrBlank()) put("date", date)
+        }
+        return DayShiftJson.parseTimeEntry(JSONObject(request("POST", "/api/time", body)))
+    }
+
+    fun deleteTimeEntry(id: String) {
+        request("DELETE", "/api/time/$id")
+    }
+
+    fun startTimer(category: String, note: String = ""): ActiveTimer? {
+        val body = JSONObject().apply {
+            put("category", category)
+            if (note.isNotBlank()) put("note", note)
+        }
+        val resp = JSONObject(request("POST", "/api/time/timer/start", body))
+        return DayShiftJson.parseActiveTimer(resp.optJSONObject("active_timer"))
+    }
+
+    fun stopTimer(discard: Boolean = false, note: String? = null) {
+        val body = JSONObject().apply {
+            put("discard", discard)
+            if (note != null) put("note", note)
+        }
+        request("POST", "/api/time/timer/stop", body)
+    }
+
+    fun getTimeStats(days: Int = 14): TimeStatsResponse =
+        DayShiftJson.parseTimeStats(request("GET", "/api/time/stats?days=$days"))
 
     fun updateSettings(dayStartHour: Int? = null, timezone: String? = null): AppSettings {
         val body = JSONObject().apply {

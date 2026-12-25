@@ -41,8 +41,24 @@ MAX_BODY_BYTES = 256 * 1024
 MAX_SUBTASKS = 50
 MAX_LOG_TEXT_LEN = 2000
 MAX_LOG_TAG_LEN = 40
+MAX_TIME_NOTE_LEN = 200
 RECENT_DAYS = 28
-API_VERSION = 7
+API_VERSION = 8
+# Activity time categories: first 4 count as "productive"; personal is separate (not productive);
+# leisure is tracked separately.
+TIME_CATEGORIES = ("work", "development", "physical", "maintenance", "personal", "leisure")
+PRODUCTIVE_TIME_CATEGORIES = ("work", "development", "physical", "maintenance")
+TIME_CATEGORY_ALIASES = {
+    "work": "work",
+    "dev": "development",
+    "development": "development",
+    "physical": "physical",
+    "phys": "physical",
+    "maint": "maintenance",
+    "maintenance": "maintenance",
+    "personal": "personal",
+    "leisure": "leisure",
+}
 # Subtask checks of one-off tasks don't depend on the day: they use this key instead of a date.
 ONE_OFF_CHECK_KEY = ""
 
@@ -190,6 +206,7 @@ class DayShiftStore:
                 completed_date TEXT,
                 completed_at TEXT,
                 duration_min INTEGER NOT NULL DEFAULT 0,
+                time_category TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -232,6 +249,7 @@ class DayShiftStore:
                 pinned INTEGER NOT NULL DEFAULT 1 CHECK(pinned IN (0, 1)),
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0, 1)),
+                time_category TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -259,6 +277,18 @@ class DayShiftStore:
 
             CREATE INDEX IF NOT EXISTS idx_day_logs_date
                 ON day_logs(logical_date, logged_at);
+
+            CREATE TABLE IF NOT EXISTS time_entries (
+                id TEXT PRIMARY KEY,
+                logical_date TEXT NOT NULL,
+                category TEXT NOT NULL CHECK(category IN ('work','development','physical','maintenance','personal','leisure')),
+                duration_min INTEGER NOT NULL CHECK(duration_min > 0 AND duration_min <= 1440),
+                note TEXT NOT NULL DEFAULT '',
+                logged_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_time_entries_date
+                ON time_entries(logical_date, logged_at);
             """
         )
 
@@ -283,6 +313,12 @@ class DayShiftStore:
         # v1.4: optional per-task completion duration in minutes (0 = not logged)
         if "duration_min" not in cols:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN duration_min INTEGER NOT NULL DEFAULT 0")
+        # v1.5: optional activity time category on tasks and counters
+        if "time_category" not in cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN time_category TEXT NOT NULL DEFAULT ''")
+        counter_cols = self._table_columns("counters")
+        if "time_category" not in counter_cols:
+            self._conn.execute("ALTER TABLE counters ADD COLUMN time_category TEXT NOT NULL DEFAULT ''")
         comp_cols = self._table_columns("task_completions")
         if "duration_min" not in comp_cols:
             self._conn.execute("ALTER TABLE task_completions ADD COLUMN duration_min INTEGER NOT NULL DEFAULT 0")
@@ -645,6 +681,7 @@ class DayShiftStore:
             "completed_date": target_date.isoformat() if (is_recurring and completed) else row["completed_date"],
             "completed_at": completed_at,
             "duration_min": duration_min,
+            "time_category": row["time_category"],
             **stats,
             "subtasks": self._subtasks_for(row["id"], check_key),
             "created_at": row["created_at"],
@@ -677,6 +714,7 @@ class DayShiftStore:
             "pinned": bool(row["pinned"]),
             "sort_order": row["sort_order"],
             "archived": bool(row["archived"]),
+            "time_category": row["time_category"],
             "logical_date": target_str,
             "total": total,
             "remaining": remaining,
@@ -738,6 +776,7 @@ class DayShiftStore:
                 raise ValueError("quick_adds must contain at least one non-zero integer")
         pinned = 1 if bool(payload.get("pinned", True)) else 0
         sort_order = int(payload.get("sort_order", 0))
+        time_category = self._normalize_time_category(payload.get("time_category"), allow_empty=True)
         counter_id = str(payload.get("id") or "").strip() or uuid.uuid4().hex[:12]
         now_iso = utc_now_iso(self._now())
 
@@ -745,10 +784,10 @@ class DayShiftStore:
             self._conn.execute(
                 """
                 INSERT INTO counters
-                    (id, name, unit, target, direction, quick_adds, pinned, sort_order, archived, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                    (id, name, unit, target, direction, quick_adds, pinned, sort_order, archived, time_category, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                 """,
-                (counter_id, name, unit, target, direction, json.dumps(quick_adds), pinned, sort_order, now_iso, now_iso),
+                (counter_id, name, unit, target, direction, json.dumps(quick_adds), pinned, sort_order, time_category, now_iso, now_iso),
             )
             self._conn.commit()
         return self.get_counter(counter_id)  # type: ignore[return-value]
@@ -794,15 +833,18 @@ class DayShiftStore:
             archived = existing["archived"]
             if "archived" in payload:
                 archived = 1 if bool(payload["archived"]) else 0
+            time_category = existing["time_category"]
+            if "time_category" in payload:
+                time_category = self._normalize_time_category(payload["time_category"], allow_empty=True)
             now_iso = utc_now_iso(self._now())
             self._conn.execute(
                 """
                 UPDATE counters
                 SET name = ?, unit = ?, target = ?, direction = ?, quick_adds = ?,
-                    pinned = ?, sort_order = ?, archived = ?, updated_at = ?
+                    pinned = ?, sort_order = ?, archived = ?, time_category = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (name, unit, target, direction, quick_adds_json, pinned, sort_order, archived, now_iso, counter_id),
+                (name, unit, target, direction, quick_adds_json, pinned, sort_order, archived, time_category, now_iso, counter_id),
             )
             self._conn.commit()
         return self.get_counter(counter_id)
@@ -996,6 +1038,364 @@ class DayShiftStore:
             self._conn.commit()
             return cur.rowcount > 0
 
+    # Activity Time Tracking & Live Timer
+    @staticmethod
+    def _normalize_time_category(raw: Any, allow_empty: bool = False) -> str:
+        val = str(raw or "").strip().lower()
+        if not val:
+            if allow_empty:
+                return ""
+            raise ValueError(f"category must be one of {TIME_CATEGORIES}")
+        mapped = TIME_CATEGORY_ALIASES.get(val)
+        if mapped is None:
+            raise ValueError(f"category must be one of {TIME_CATEGORIES}")
+        return mapped
+
+    @staticmethod
+    def _serialize_time_entry(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "logical_date": row["logical_date"],
+            "category": row["category"],
+            "duration_min": int(row["duration_min"]),
+            "note": row["note"],
+            "logged_at": row["logged_at"],
+        }
+
+    def get_active_timer(self) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM settings WHERE key = 'active_timer'"
+            ).fetchone()
+        if not row or not row["value"]:
+            return None
+        try:
+            data = json.loads(row["value"])
+            cat = TIME_CATEGORY_ALIASES.get(str(data.get("category", "")).lower())
+            started_at = str(data.get("started_at", ""))
+            if not cat or not started_at:
+                return None
+            return {"category": cat, "started_at": started_at, "note": str(data.get("note", ""))}
+        except (ValueError, TypeError):
+            return None
+
+    def _set_active_timer(self, timer: dict[str, Any] | None) -> None:
+        if timer is None:
+            self._conn.execute("DELETE FROM settings WHERE key = 'active_timer'")
+        else:
+            self._conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('active_timer', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (json.dumps(timer, ensure_ascii=False),),
+            )
+
+    def _finish_running_timer_locked(self, discard: bool = False, note_override: str | None = None) -> dict[str, Any] | None:
+        running = self.get_active_timer()
+        if running is None:
+            return None
+        self._set_active_timer(None)
+        if discard:
+            return None
+        now = self._now()
+        try:
+            started_dt = datetime.fromisoformat(running["started_at"].replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        elapsed_sec = (now - started_dt).total_seconds()
+        if elapsed_sec < 30:
+            return None
+        duration_min = max(1, min(1440, int(round(elapsed_sec / 60.0))))
+        note = str(note_override if note_override is not None else running.get("note", "")).strip()[:MAX_TIME_NOTE_LEN]
+        info = self.current_day_info()
+        entry_id = uuid.uuid4().hex[:12]
+        logged_at = utc_now_iso(now)
+        self._conn.execute(
+            "INSERT INTO time_entries (id, logical_date, category, duration_min, note, logged_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (entry_id, info.logical_date_str, running["category"], duration_min, note, logged_at),
+        )
+        row = self._conn.execute("SELECT * FROM time_entries WHERE id = ?", (entry_id,)).fetchone()
+        return self._serialize_time_entry(row)
+
+    def start_timer(self, payload: dict[str, Any]) -> dict[str, Any]:
+        category = self._normalize_time_category(payload.get("category"), allow_empty=False)
+        note = str(payload.get("note", "")).strip()
+        if len(note) > MAX_TIME_NOTE_LEN:
+            raise ValueError(f"note must be at most {MAX_TIME_NOTE_LEN} characters")
+        started_at = utc_now_iso(self._now())
+        timer = {"category": category, "started_at": started_at, "note": note}
+        with self._lock:
+            stopped_entry = self._finish_running_timer_locked(discard=False)
+            self._set_active_timer(timer)
+            self._conn.commit()
+        return {"active_timer": timer, "stopped_entry": stopped_entry}
+
+    def stop_timer(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        data = payload or {}
+        discard = bool(data.get("discard", False))
+        note_override = str(data["note"]).strip() if "note" in data and data["note"] is not None else None
+        with self._lock:
+            entry = self._finish_running_timer_locked(discard=discard, note_override=note_override)
+            self._conn.commit()
+        return {"active_timer": None, "entry": entry}
+
+    def get_time_entries(
+        self,
+        date_override: str | None = None,
+        days: int | None = None,
+    ) -> list[dict[str, Any]]:
+        info = self.current_day_info()
+        with self._lock:
+            if days is not None:
+                n = max(1, min(90, int(days)))
+                end_date = date.fromisoformat(validate_date_str(date_override, "date") or info.logical_date_str)
+                start_str = (end_date - timedelta(days=n - 1)).isoformat()
+                end_str = end_date.isoformat()
+                rows = self._conn.execute(
+                    "SELECT * FROM time_entries WHERE logical_date BETWEEN ? AND ? "
+                    "ORDER BY logical_date DESC, logged_at DESC, rowid DESC",
+                    (start_str, end_str),
+                ).fetchall()
+            else:
+                target_str = validate_date_str(date_override, "date") or info.logical_date_str
+                rows = self._conn.execute(
+                    "SELECT * FROM time_entries WHERE logical_date = ? ORDER BY logged_at ASC, rowid ASC",
+                    (target_str,),
+                ).fetchall()
+        return [self._serialize_time_entry(r) for r in rows]
+
+    def create_time_entry(self, payload: dict[str, Any]) -> dict[str, Any]:
+        category = self._normalize_time_category(payload.get("category"), allow_empty=False)
+        duration_min = self._int_field(payload, "duration_min", 0, 1, 1440)
+        note = str(payload.get("note", "")).strip()
+        if len(note) > MAX_TIME_NOTE_LEN:
+            raise ValueError(f"note must be at most {MAX_TIME_NOTE_LEN} characters")
+        info = self.current_day_info()
+        target_str = validate_date_str(payload.get("date"), "date") or info.logical_date_str
+        entry_id = uuid.uuid4().hex[:12]
+        logged_at = utc_now_iso(self._now())
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO time_entries (id, logical_date, category, duration_min, note, logged_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (entry_id, target_str, category, duration_min, note, logged_at),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM time_entries WHERE id = ?", (entry_id,)).fetchone()
+        return self._serialize_time_entry(row)
+
+    def update_time_entry(self, entry_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        with self._lock:
+            existing = self._conn.execute("SELECT * FROM time_entries WHERE id = ?", (entry_id,)).fetchone()
+            if existing is None:
+                return None
+            category = existing["category"]
+            if "category" in payload:
+                category = self._normalize_time_category(payload["category"], allow_empty=False)
+            duration_min = self._int_field(payload, "duration_min", int(existing["duration_min"]), 1, 1440)
+            note = existing["note"]
+            if "note" in payload:
+                note = str(payload["note"] or "").strip()
+                if len(note) > MAX_TIME_NOTE_LEN:
+                    raise ValueError(f"note must be at most {MAX_TIME_NOTE_LEN} characters")
+            logical_date = existing["logical_date"]
+            if "date" in payload:
+                logical_date = validate_date_str(payload["date"], "date") or logical_date
+            self._conn.execute(
+                "UPDATE time_entries SET category = ?, duration_min = ?, note = ?, logical_date = ? WHERE id = ?",
+                (category, duration_min, note, logical_date, entry_id),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM time_entries WHERE id = ?", (entry_id,)).fetchone()
+        return self._serialize_time_entry(row)
+
+    def delete_time_entry(self, entry_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM time_entries WHERE id = ?", (entry_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def _compute_time_breakdown_range(
+        self,
+        start_str: str,
+        end_str: str,
+        include_items: bool = False,
+    ) -> dict[str, dict[str, Any]]:
+        """Aggregates minutes per logical_date across manual/timer time_entries, linked counters,
+        linked timed tasks, and category-tagged quick logs without double-counting."""
+        with self._lock:
+            entry_rows = self._conn.execute(
+                "SELECT id, logical_date, category, duration_min, note, logged_at "
+                "FROM time_entries WHERE logical_date BETWEEN ? AND ? ORDER BY logged_at ASC, rowid ASC",
+                (start_str, end_str),
+            ).fetchall()
+            counter_rows = self._conn.execute(
+                """
+                SELECT ce.id, ce.logical_date, c.time_category AS category, ce.amount, c.name, ce.label, ce.logged_at
+                FROM counter_entries ce
+                JOIN counters c ON c.id = ce.counter_id
+                WHERE ce.logical_date BETWEEN ? AND ? AND c.time_category != '' AND ce.amount > 0
+                ORDER BY ce.logged_at ASC, ce.rowid ASC
+                """,
+                (start_str, end_str),
+            ).fetchall()
+            rec_task_rows = self._conn.execute(
+                """
+                SELECT tc.logical_date, tc.task_id, t.title, t.time_category AS category, tc.duration_min, tc.completed_at
+                FROM task_completions tc
+                JOIN tasks t ON t.id = tc.task_id
+                WHERE tc.logical_date BETWEEN ? AND ? AND tc.duration_min > 0 AND t.time_category != ''
+                ORDER BY tc.completed_at ASC
+                """,
+                (start_str, end_str),
+            ).fetchall()
+            oneoff_task_rows = self._conn.execute(
+                """
+                SELECT completed_date AS logical_date, id AS task_id, title, time_category AS category, duration_min, completed_at
+                FROM tasks
+                WHERE repeat_rule = 'none' AND completed_date BETWEEN ? AND ? AND duration_min > 0 AND time_category != ''
+                ORDER BY completed_at ASC
+                """,
+                (start_str, end_str),
+            ).fetchall()
+            log_rows = self._conn.execute(
+                "SELECT id, logical_date, text, tag, duration_min, logged_at "
+                "FROM day_logs WHERE logical_date BETWEEN ? AND ? AND duration_min > 0 AND tag != '' "
+                "ORDER BY logged_at ASC, rowid ASC",
+                (start_str, end_str),
+            ).fetchall()
+
+        per_day_cats: dict[str, dict[str, int]] = {}
+        per_day_items: dict[str, list[dict[str, Any]]] = {}
+
+        def add_chunk(d: str, raw_cat: str, mins: int, item: dict[str, Any] | None = None) -> None:
+            cat = TIME_CATEGORY_ALIASES.get(str(raw_cat or "").strip().lower())
+            if not cat or mins <= 0:
+                return
+            cats = per_day_cats.setdefault(d, {c: 0 for c in TIME_CATEGORIES})
+            cats[cat] += mins
+            if include_items and item is not None:
+                per_day_items.setdefault(d, []).append(item)
+
+        for r in entry_rows:
+            mins = int(r["duration_min"])
+            add_chunk(
+                r["logical_date"],
+                r["category"],
+                mins,
+                {
+                    "id": r["id"],
+                    "source": "entry",
+                    "category": r["category"],
+                    "duration_min": mins,
+                    "label": r["note"] or r["category"].capitalize(),
+                    "logged_at": r["logged_at"],
+                },
+            )
+
+        for r in counter_rows:
+            mins = int(r["amount"])
+            add_chunk(
+                r["logical_date"],
+                r["category"],
+                mins,
+                {
+                    "id": r["id"],
+                    "source": "counter",
+                    "category": r["category"],
+                    "duration_min": mins,
+                    "label": f"{r['name']} ({r['label']})" if r["label"] else r["name"],
+                    "logged_at": r["logged_at"],
+                },
+            )
+
+        for r in [*rec_task_rows, *oneoff_task_rows]:
+            mins = int(r["duration_min"])
+            add_chunk(
+                r["logical_date"],
+                r["category"],
+                mins,
+                {
+                    "id": r["task_id"],
+                    "source": "task",
+                    "category": r["category"],
+                    "duration_min": mins,
+                    "label": r["title"],
+                    "logged_at": r["completed_at"] or "",
+                },
+            )
+
+        for r in log_rows:
+            cat = TIME_CATEGORY_ALIASES.get(str(r["tag"] or "").strip().lower())
+            if not cat:
+                continue
+            mins = int(r["duration_min"])
+            add_chunk(
+                r["logical_date"],
+                cat,
+                mins,
+                {
+                    "id": r["id"],
+                    "source": "log",
+                    "category": cat,
+                    "duration_min": mins,
+                    "label": r["text"],
+                    "logged_at": r["logged_at"],
+                },
+            )
+
+        out: dict[str, dict[str, Any]] = {}
+        cur = date.fromisoformat(start_str)
+        end_d = date.fromisoformat(end_str)
+        while cur <= end_d:
+            ds = cur.isoformat()
+            by_cat = per_day_cats.get(ds, {c: 0 for c in TIME_CATEGORIES})
+            productive = sum(by_cat[c] for c in PRODUCTIVE_TIME_CATEGORIES)
+            personal = by_cat["personal"]
+            leisure = by_cat["leisure"]
+            logged = productive + personal + leisure
+            entry: dict[str, Any] = {
+                "logical_date": ds,
+                "by_category": by_cat,
+                "productive_min": productive,
+                "personal_min": personal,
+                "leisure_min": leisure,
+                "logged_min": logged,
+            }
+            if include_items:
+                entry["items"] = per_day_items.get(ds, [])
+            out[ds] = entry
+            cur += timedelta(days=1)
+        return out
+
+    def get_time_stats(self, days: int = 14) -> dict[str, Any]:
+        days = max(1, min(90, int(days)))
+        info = self.current_day_info()
+        start_day = info.logical_date - timedelta(days=days - 1)
+        start_str = start_day.isoformat()
+        end_str = info.logical_date_str
+        by_day = self._compute_time_breakdown_range(start_str, end_str, include_items=False)
+        day_list = [by_day[(start_day + timedelta(days=i)).isoformat()] for i in range(days)]
+        total_by_cat = {
+            c: sum(d["by_category"][c] for d in day_list) for c in TIME_CATEGORIES
+        }
+        total_productive = sum(d["productive_min"] for d in day_list)
+        total_personal = sum(d["personal_min"] for d in day_list)
+        total_leisure = sum(d["leisure_min"] for d in day_list)
+        return {
+            "current_logical_date": end_str,
+            "days_count": days,
+            "active_timer": self.get_active_timer(),
+            "totals": {
+                "by_category": total_by_cat,
+                "productive_min": total_productive,
+                "personal_min": total_personal,
+                "leisure_min": total_leisure,
+                "logged_min": total_productive + total_personal + total_leisure,
+            },
+            "days": day_list,
+        }
+
     def get_today(self, date_override: str | None = None) -> dict[str, Any]:
         settings = self.get_settings()
         info = compute_logical_day(self._now(), settings["timezone"], settings["day_start_hour"])
@@ -1047,6 +1447,8 @@ class DayShiftStore:
 
         counters = self.get_counters(target_str)
         logs = self.get_logs(target_str)
+        time_entries = self.get_time_entries(target_str)
+        time_summary = self._compute_time_breakdown_range(target_str, target_str, include_items=True)[target_str]
         return {
             "logical_date": target_str,
             "current_logical_date": info.logical_date_str,
@@ -1058,6 +1460,9 @@ class DayShiftStore:
             "counters": counters,
             "tasks": tasks_out,
             "logs": logs,
+            "active_timer": self.get_active_timer(),
+            "time_entries": time_entries,
+            "time_summary": time_summary,
             "upcoming_count": upcoming_count,
         }
 
@@ -1154,6 +1559,7 @@ class DayShiftStore:
         if is_recurring:
             due_date = None
         sort_order = int(payload.get("sort_order", 0))
+        time_category = self._normalize_time_category(payload.get("time_category"), allow_empty=True)
         now_iso = utc_now_iso(self._now())
         task_id = uuid.uuid4().hex[:12]
 
@@ -1163,13 +1569,13 @@ class DayShiftStore:
                 INSERT INTO tasks
                     (id, title, section, is_recurring, repeat_rule, repeat_days, list_name, priority,
                      time_of_day, min_gap_days, max_per_week,
-                     notes, due_date, sort_order, archived, created_at, updated_at)
-                VALUES (?, ?, 'general', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                     notes, due_date, sort_order, archived, time_category, created_at, updated_at)
+                VALUES (?, ?, 'general', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                 """,
                 (
                     task_id, title, is_recurring, repeat_rule, json.dumps(repeat_days),
                     list_name, priority, time_of_day, min_gap, max_week,
-                    notes, due_date, sort_order, now_iso, now_iso,
+                    notes, due_date, sort_order, time_category, now_iso, now_iso,
                 ),
             )
             self._replace_subtasks(task_id, subtasks)
@@ -1218,6 +1624,9 @@ class DayShiftStore:
             archived = existing["archived"]
             if "archived" in payload:
                 archived = 1 if bool(payload["archived"]) else 0
+            time_category = existing["time_category"]
+            if "time_category" in payload:
+                time_category = self._normalize_time_category(payload["time_category"], allow_empty=True)
 
             now_iso = utc_now_iso(self._now())
             self._conn.execute(
@@ -1225,13 +1634,13 @@ class DayShiftStore:
                 UPDATE tasks
                 SET title = ?, section = 'general', is_recurring = ?, repeat_rule = ?, repeat_days = ?,
                     list_name = ?, priority = ?, time_of_day = ?, min_gap_days = ?, max_per_week = ?,
-                    notes = ?, due_date = ?, sort_order = ?, archived = ?, updated_at = ?
+                    notes = ?, due_date = ?, sort_order = ?, archived = ?, time_category = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
                     title, is_recurring, repeat_rule, json.dumps(repeat_days),
                     list_name, priority, time_of_day, min_gap, max_week,
-                    notes, due_date, sort_order, archived, now_iso, task_id,
+                    notes, due_date, sort_order, archived, time_category, now_iso, task_id,
                 ),
             )
             if subtasks is not None:
@@ -1556,6 +1965,7 @@ class DayShiftStore:
             task_durs_by_day.setdefault(r["logical_date"], []).append(
                 {"task_id": r["task_id"], "title": r["title"], "duration_min": int(r["duration_min"])}
             )
+        time_by_day = self._compute_time_breakdown_range(start_str, end_str, include_items=False)
         items = []
         for offset in range(days):
             d = (start_day + timedelta(days=offset)).isoformat()
@@ -1582,6 +1992,7 @@ class DayShiftStore:
                     "task_durations": day_task_durs,
                     "logs_count": len(day_logs),
                     "logs": day_logs,
+                    "time_summary": time_by_day[d],
                 }
             )
         return {"current_logical_date": end_str, "days": items}
@@ -1812,6 +2223,57 @@ def make_handler(store: DayShiftStore, api_token: str | None) -> type[BaseHTTPRe
                                 self._send_json(HTTPStatus.OK, {"deleted": log_id})
                             else:
                                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "log not found"})
+                            return
+
+                if method == "GET" and path == "/api/time/stats":
+                    days = int(qs.get("days", ["14"])[0])
+                    self._send_json(HTTPStatus.OK, store.get_time_stats(days))
+                    return
+
+                if method == "POST" and path == "/api/time/timer/start":
+                    data = self._read_json()
+                    self._send_json(HTTPStatus.OK, store.start_timer(data))
+                    return
+
+                if method == "POST" and path == "/api/time/timer/stop":
+                    data = self._read_json()
+                    self._send_json(HTTPStatus.OK, store.stop_timer(data))
+                    return
+
+                if method == "GET" and path == "/api/time":
+                    date_param = qs.get("date", [None])[0]
+                    days_param = qs.get("days", [None])[0]
+                    days_val = int(days_param) if days_param is not None else None
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "active_timer": store.get_active_timer(),
+                            "entries": store.get_time_entries(date_param, days_val),
+                        },
+                    )
+                    return
+
+                if method == "POST" and path == "/api/time":
+                    data = self._read_json()
+                    self._send_json(HTTPStatus.CREATED, store.create_time_entry(data))
+                    return
+
+                if path.startswith("/api/time/"):
+                    entry_id = path[len("/api/time/") :]
+                    if "/" not in entry_id and entry_id:
+                        if method == "PATCH":
+                            data = self._read_json()
+                            updated = store.update_time_entry(entry_id, data)
+                            if updated is None:
+                                self._send_json(HTTPStatus.NOT_FOUND, {"error": "time entry not found"})
+                            else:
+                                self._send_json(HTTPStatus.OK, updated)
+                            return
+                        if method == "DELETE":
+                            if store.delete_time_entry(entry_id):
+                                self._send_json(HTTPStatus.OK, {"deleted": entry_id})
+                            else:
+                                self._send_json(HTTPStatus.NOT_FOUND, {"error": "time entry not found"})
                             return
 
                 if method == "GET" and path == "/api/settings":

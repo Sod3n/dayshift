@@ -129,6 +129,9 @@ def main() -> None:
                        help="Time-of-day group")
     p_add.add_argument("--min-gap", type=int, default=0, help="Recurring: days that must pass since last done")
     p_add.add_argument("--max-week", type=int, default=0, help="Recurring: at most this many times in 7 days")
+    p_add.add_argument("--time-category", default="",
+                       choices=["", "work", "development", "physical", "maintenance", "personal", "leisure"],
+                       help="Activity time category for task durations")
 
     p_edit = sub.add_parser("edit-task", help="Edit a task")
     p_edit.add_argument("id")
@@ -144,6 +147,9 @@ def main() -> None:
     p_edit.add_argument("--time", choices=["anytime", "morning", "day", "evening"], help="Time-of-day group")
     p_edit.add_argument("--min-gap", type=int, help="Recurring: days that must pass since last done (0 = off)")
     p_edit.add_argument("--max-week", type=int, help="Recurring: at most this many times in 7 days (0 = off)")
+    p_edit.add_argument("--time-category",
+                        choices=["", "work", "development", "physical", "maintenance", "personal", "leisure"],
+                        help="Activity time category for task durations (empty clears)")
 
     p_toggle = sub.add_parser("toggle", help="Toggle task completion (optionally with minutes spent)")
     p_toggle.add_argument("id")
@@ -173,6 +179,9 @@ def main() -> None:
     p_add_c.add_argument("--direction", choices=["min", "max"], default="min")
     p_add_c.add_argument("--quick", help="Comma-separated quick-add amounts, e.g. 100,250,500")
     p_add_c.add_argument("--unpinned", action="store_true")
+    p_add_c.add_argument("--time-category", default="",
+                         choices=["", "work", "development", "physical", "maintenance", "personal", "leisure"],
+                         help="Link minute counter entries to an activity time category")
 
     p_edit_c = sub.add_parser("edit-counter", help="Edit a numeric counter")
     p_edit_c.add_argument("id")
@@ -182,6 +191,9 @@ def main() -> None:
     p_edit_c.add_argument("--direction", choices=["min", "max"])
     p_edit_c.add_argument("--quick")
     p_edit_c.add_argument("--pinned", choices=["true", "false"])
+    p_edit_c.add_argument("--time-category",
+                          choices=["", "work", "development", "physical", "maintenance", "personal", "leisure"],
+                          help="Link minute counter entries to an activity time category (empty clears)")
 
     p_del_c = sub.add_parser("del-counter", help="Delete a numeric counter")
     p_del_c.add_argument("id")
@@ -223,6 +235,30 @@ def main() -> None:
     p_sum = sub.add_parser("summary", help="Multi-day summary")
     p_sum.add_argument("--days", type=int, default=7)
 
+    p_time = sub.add_parser("time", help="List activity time entries and active timer")
+    p_time.add_argument("--date", help="Logical date YYYY-MM-DD")
+    p_time.add_argument("--days", type=int, help="Fetch last N days instead of a single day")
+
+    p_add_t = sub.add_parser("add-time", help="Log minutes to an activity time category")
+    p_add_t.add_argument("category", choices=["work", "development", "physical", "maintenance", "personal", "leisure"])
+    p_add_t.add_argument("duration_min", type=int)
+    p_add_t.add_argument("note", nargs="?", default="")
+    p_add_t.add_argument("--date", help="Logical date YYYY-MM-DD")
+
+    p_del_t = sub.add_parser("del-time", help="Delete an activity time entry")
+    p_del_t.add_argument("id")
+
+    p_tstart = sub.add_parser("timer-start", help="Start (or switch) live activity timer")
+    p_tstart.add_argument("category", choices=["work", "development", "physical", "maintenance", "personal", "leisure"])
+    p_tstart.add_argument("note", nargs="?", default="")
+
+    p_tstop = sub.add_parser("timer-stop", help="Stop live activity timer and log elapsed minutes")
+    p_tstop.add_argument("--discard", action="store_true", help="Stop without logging")
+    p_tstop.add_argument("--note", help="Override note on the logged entry")
+
+    p_tstats = sub.add_parser("time-stats", help="Multi-day activity time stats")
+    p_tstats.add_argument("--days", type=int, default=14)
+
     args = p.parse_args()
     if args.cmd == "today":
         res = api_call("GET", "/api/today", query={"date": args.date})
@@ -240,6 +276,7 @@ def main() -> None:
             "time_of_day": args.time,
             "min_gap_days": args.min_gap,
             "max_per_week": args.max_week,
+            "time_category": args.time_category,
         }
         if args.days:
             body["repeat_days"] = parse_csv_ints(args.days)
@@ -270,6 +307,8 @@ def main() -> None:
             patch["min_gap_days"] = args.min_gap
         if args.max_week is not None:
             patch["max_per_week"] = args.max_week
+        if args.time_category is not None:
+            patch["time_category"] = args.time_category
         res = api_call("PATCH", f"/api/tasks/{args.id}", patch)
     elif args.cmd == "toggle":
         body = {}
@@ -300,6 +339,7 @@ def main() -> None:
             "target": args.target,
             "direction": args.direction,
             "pinned": not args.unpinned,
+            "time_category": args.time_category,
         }
         if args.quick:
             body["quick_adds"] = parse_csv_ints(args.quick)
@@ -318,6 +358,8 @@ def main() -> None:
             patch["quick_adds"] = parse_csv_ints(args.quick)
         if args.pinned is not None:
             patch["pinned"] = args.pinned == "true"
+        if args.time_category is not None:
+            patch["time_category"] = args.time_category
         res = api_call("PATCH", f"/api/counters/{args.id}", patch)
     elif args.cmd == "del-counter":
         res = api_call("DELETE", f"/api/counters/{args.id}")
@@ -359,6 +401,29 @@ def main() -> None:
         res = api_call("PATCH", "/api/settings", patch) if patch else api_call("GET", "/api/settings")
     elif args.cmd == "summary":
         res = api_call("GET", "/api/summary", query={"days": args.days})
+    elif args.cmd == "time":
+        res = api_call("GET", "/api/time", query={"date": args.date, "days": args.days})
+    elif args.cmd == "add-time":
+        body = {"category": args.category, "duration_min": args.duration_min}
+        if args.note:
+            body["note"] = args.note
+        if args.date:
+            body["date"] = args.date
+        res = api_call("POST", "/api/time", body)
+    elif args.cmd == "del-time":
+        res = api_call("DELETE", f"/api/time/{args.id}")
+    elif args.cmd == "timer-start":
+        body = {"category": args.category}
+        if args.note:
+            body["note"] = args.note
+        res = api_call("POST", "/api/time/timer/start", body)
+    elif args.cmd == "timer-stop":
+        body = {"discard": args.discard}
+        if args.note is not None:
+            body["note"] = args.note
+        res = api_call("POST", "/api/time/timer/stop", body)
+    elif args.cmd == "time-stats":
+        res = api_call("GET", "/api/time/stats", query={"days": args.days})
     else:
         sys.exit(2)
 

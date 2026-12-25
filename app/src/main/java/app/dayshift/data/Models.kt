@@ -40,6 +40,28 @@ enum class DayPart(val key: String, val label: String) {
     }
 }
 
+/** Activity time categories; the first 4 roll up into "Productive", PERSONAL is tracked separately
+ *  (not productive), and LEISURE is tracked separately. */
+enum class ActivityCategory(
+    val key: String,
+    val label: String,
+    val shortLabel: String,
+    val isProductive: Boolean,
+    val examples: String,
+) {
+    WORK("work", "Work", "Work", true, "Paid programming, reviewing results"),
+    DEVELOPMENT("development", "Development", "Dev", true, "Illustration, MEXT, voice, makeup"),
+    PHYSICAL("physical", "Physical progress", "Physical", true, "Exercise, stretching, IPL"),
+    MAINTENANCE("maintenance", "Maintenance", "Maint", true, "Cleaning, hygiene, household"),
+    PERSONAL("personal", "Personal interests", "Personal", false, "Recreational coding, research"),
+    LEISURE("leisure", "Leisure", "Leisure", false, "Games, manhwa, entertainment");
+
+    companion object {
+        fun of(key: String?): ActivityCategory? =
+            entries.firstOrNull { it.key.equals(key?.trim(), ignoreCase = true) }
+    }
+}
+
 /** Tasks of one time of day, in display order: open, then waiting (not allowed yet), then done. */
 data class TaskGroup(val part: DayPart, val tasks: List<TaskItem>) {
     val doneCount: Int get() = tasks.count { it.completed }
@@ -90,6 +112,7 @@ data class TaskItem(
     val completedAt: String? = null,
     /** Optional logged duration (minutes) for this task's completion on the shown day; 0 = not logged. */
     val durationMin: Int = 0,
+    val timeCategory: String = "",
     val avgDurationMin: Int? = null,
     val totalDurationMin: Int = 0,
     val durationSamples: Int = 0,
@@ -134,6 +157,7 @@ data class TaskDraft(
     val timeOfDay: String = "",
     val minGapDays: Int = 0,
     val maxPerWeek: Int = 0,
+    val timeCategory: String = "",
 )
 
 data class CounterEntry(
@@ -154,6 +178,7 @@ data class CounterItem(
     val quickAdds: List<Int> = listOf(1, 5, 10),
     val pinned: Boolean = true,
     val sortOrder: Int = 0,
+    val timeCategory: String = "",
     val logicalDate: String = "",
     val total: Int = 0,
     val remaining: Int = 0,
@@ -225,6 +250,50 @@ data class DayLogEntry(
     val loggedAt: String = "",
 )
 
+data class ActiveTimer(
+    val category: String,
+    val startedAt: String,
+    val note: String = "",
+)
+
+data class TimeEntry(
+    val id: String,
+    val logicalDate: String,
+    val category: String,
+    val durationMin: Int,
+    val note: String = "",
+    val loggedAt: String = "",
+)
+
+data class TimeBreakdownItem(
+    val id: String,
+    val source: String, // "entry", "counter", "task", "log"
+    val category: String,
+    val durationMin: Int,
+    val label: String,
+    val loggedAt: String = "",
+)
+
+data class DayTimeSummary(
+    val logicalDate: String = "",
+    val byCategory: Map<String, Int> = ActivityCategory.entries.associate { it.key to 0 },
+    val productiveMin: Int = 0,
+    val personalMin: Int = 0,
+    val leisureMin: Int = 0,
+    val loggedMin: Int = 0,
+    val items: List<TimeBreakdownItem> = emptyList(),
+) {
+    fun minutesFor(cat: ActivityCategory): Int = byCategory[cat.key] ?: 0
+}
+
+data class TimeStatsResponse(
+    val currentLogicalDate: String,
+    val daysCount: Int,
+    val activeTimer: ActiveTimer?,
+    val totals: DayTimeSummary,
+    val days: List<DayTimeSummary>,
+)
+
 data class DaySnapshot(
     val logicalDate: String,
     val currentLogicalDate: String,
@@ -235,6 +304,9 @@ data class DaySnapshot(
     val counters: List<CounterItem>,
     val tasks: List<TaskItem>,
     val logs: List<DayLogEntry> = emptyList(),
+    val activeTimer: ActiveTimer? = null,
+    val timeEntries: List<TimeEntry> = emptyList(),
+    val timeSummary: DayTimeSummary = DayTimeSummary(),
     val upcomingCount: Int = 0,
 ) {
     val pinnedCounters: List<CounterItem> get() = counters.filter { it.pinned }
@@ -302,6 +374,7 @@ object DayShiftJson {
             completed = obj.optBoolean("completed", false),
             completedAt = obj.optString("completed_at", "").takeIf { it.isNotEmpty() && !obj.isNull("completed_at") },
             durationMin = obj.optInt("duration_min", 0).coerceAtLeast(0),
+            timeCategory = obj.optString("time_category", ""),
             avgDurationMin = avgDuration,
             totalDurationMin = durs.optInt("total", 0).coerceAtLeast(0),
             durationSamples = durs.optInt("samples", 0).coerceAtLeast(0),
@@ -345,6 +418,7 @@ object DayShiftJson {
             quickAdds = quickAdds.ifEmpty { listOf(1, 5, 10) },
             pinned = obj.optBoolean("pinned", true),
             sortOrder = obj.optInt("sort_order", 0),
+            timeCategory = obj.optString("time_category", ""),
             logicalDate = obj.optString("logical_date", ""),
             total = total,
             remaining = obj.optInt("remaining", if (target > 0) target - total else 0),
@@ -361,6 +435,66 @@ object DayShiftJson {
         loggedAt = obj.optString("logged_at", ""),
     )
 
+    fun parseActiveTimer(obj: JSONObject?): ActiveTimer? {
+        if (obj == null) return null
+        val cat = obj.optString("category", "")
+        val startedAt = obj.optString("started_at", "")
+        if (cat.isBlank() || startedAt.isBlank()) return null
+        return ActiveTimer(category = cat, startedAt = startedAt, note = obj.optString("note", ""))
+    }
+
+    fun parseTimeEntry(obj: JSONObject): TimeEntry = TimeEntry(
+        id = obj.getString("id"),
+        logicalDate = obj.optString("logical_date", ""),
+        category = obj.optString("category", ""),
+        durationMin = obj.optInt("duration_min", 0).coerceAtLeast(0),
+        note = obj.optString("note", ""),
+        loggedAt = obj.optString("logged_at", ""),
+    )
+
+    fun parseDayTimeSummary(obj: JSONObject?): DayTimeSummary {
+        if (obj == null) return DayTimeSummary()
+        val byCatObj = obj.optJSONObject("by_category")
+        val byCat = linkedMapOf<String, Int>()
+        ActivityCategory.entries.forEach { c ->
+            byCat[c.key] = byCatObj?.optInt(c.key, 0)?.coerceAtLeast(0) ?: 0
+        }
+        val itemsArr = obj.optJSONArray("items") ?: JSONArray()
+        val items = (0 until itemsArr.length()).mapNotNull { i ->
+            val it = itemsArr.optJSONObject(i) ?: return@mapNotNull null
+            TimeBreakdownItem(
+                id = it.optString("id", ""),
+                source = it.optString("source", "entry"),
+                category = it.optString("category", ""),
+                durationMin = it.optInt("duration_min", 0).coerceAtLeast(0),
+                label = it.optString("label", ""),
+                loggedAt = it.optString("logged_at", ""),
+            )
+        }
+        return DayTimeSummary(
+            logicalDate = obj.optString("logical_date", ""),
+            byCategory = byCat,
+            productiveMin = obj.optInt("productive_min", 0).coerceAtLeast(0),
+            personalMin = obj.optInt("personal_min", 0).coerceAtLeast(0),
+            leisureMin = obj.optInt("leisure_min", 0).coerceAtLeast(0),
+            loggedMin = obj.optInt("logged_min", 0).coerceAtLeast(0),
+            items = items,
+        )
+    }
+
+    fun parseTimeStats(raw: String): TimeStatsResponse {
+        val obj = JSONObject(raw)
+        val daysArr = obj.optJSONArray("days") ?: JSONArray()
+        val days = (0 until daysArr.length()).map { parseDayTimeSummary(daysArr.getJSONObject(it)) }
+        return TimeStatsResponse(
+            currentLogicalDate = obj.optString("current_logical_date", ""),
+            daysCount = obj.optInt("days_count", days.size),
+            activeTimer = parseActiveTimer(obj.optJSONObject("active_timer")),
+            totals = parseDayTimeSummary(obj.optJSONObject("totals")),
+            days = days,
+        )
+    }
+
     fun parseDaySnapshot(raw: String): DaySnapshot {
         val obj = JSONObject(raw)
         val settings = parseSettings(obj.optJSONObject("settings") ?: JSONObject())
@@ -370,6 +504,8 @@ object DayShiftJson {
         val counters = (0 until countersArr.length()).map { parseCounter(countersArr.getJSONObject(it)) }
         val logsArr = obj.optJSONArray("logs") ?: JSONArray()
         val logs = (0 until logsArr.length()).map { parseLog(logsArr.getJSONObject(it)) }
+        val timeArr = obj.optJSONArray("time_entries") ?: JSONArray()
+        val timeEntries = (0 until timeArr.length()).map { parseTimeEntry(timeArr.getJSONObject(it)) }
         return DaySnapshot(
             logicalDate = obj.getString("logical_date"),
             currentLogicalDate = obj.optString("current_logical_date", obj.getString("logical_date")),
@@ -380,6 +516,9 @@ object DayShiftJson {
             counters = counters,
             tasks = tasks,
             logs = logs,
+            activeTimer = parseActiveTimer(obj.optJSONObject("active_timer")),
+            timeEntries = timeEntries,
+            timeSummary = parseDayTimeSummary(obj.optJSONObject("time_summary")),
             upcomingCount = obj.optInt("upcoming_count", 0),
         )
     }
@@ -411,6 +550,7 @@ object DayShiftJson {
             co.put("quick_adds", qa)
             co.put("pinned", c.pinned)
             co.put("sort_order", c.sortOrder)
+            co.put("time_category", c.timeCategory)
             co.put("logical_date", c.logicalDate)
             co.put("total", c.total)
             co.put("remaining", c.remaining)
@@ -465,6 +605,7 @@ object DayShiftJson {
             o.put("completed", t.completed)
             if (t.completedAt != null) o.put("completed_at", t.completedAt)
             o.put("duration_min", t.durationMin)
+            o.put("time_category", t.timeCategory)
             val durLogArr = JSONArray()
             t.durationLog.forEach { e ->
                 durLogArr.put(JSONObject().put("date", e.date).put("duration_min", e.durationMin))
@@ -503,6 +644,55 @@ object DayShiftJson {
             )
         }
         root.put("logs", logsArr)
+
+        snapshot.activeTimer?.let { at ->
+            root.put(
+                "active_timer",
+                JSONObject()
+                    .put("category", at.category)
+                    .put("started_at", at.startedAt)
+                    .put("note", at.note),
+            )
+        }
+        val teArr = JSONArray()
+        snapshot.timeEntries.forEach { te ->
+            teArr.put(
+                JSONObject()
+                    .put("id", te.id)
+                    .put("logical_date", te.logicalDate)
+                    .put("category", te.category)
+                    .put("duration_min", te.durationMin)
+                    .put("note", te.note)
+                    .put("logged_at", te.loggedAt),
+            )
+        }
+        root.put("time_entries", teArr)
+        val ts = snapshot.timeSummary
+        val byCatObj = JSONObject()
+        ActivityCategory.entries.forEach { c -> byCatObj.put(c.key, ts.minutesFor(c)) }
+        val tsItems = JSONArray()
+        ts.items.forEach { it ->
+            tsItems.put(
+                JSONObject()
+                    .put("id", it.id)
+                    .put("source", it.source)
+                    .put("category", it.category)
+                    .put("duration_min", it.durationMin)
+                    .put("label", it.label)
+                    .put("logged_at", it.loggedAt),
+            )
+        }
+        root.put(
+            "time_summary",
+            JSONObject()
+                .put("logical_date", ts.logicalDate)
+                .put("by_category", byCatObj)
+                .put("productive_min", ts.productiveMin)
+                .put("personal_min", ts.personalMin)
+                .put("leisure_min", ts.leisureMin)
+                .put("logged_min", ts.loggedMin)
+                .put("items", tsItems),
+        )
         return root.toString()
     }
 
@@ -545,6 +735,16 @@ object DayShiftJson {
         minutes % 60 == 0 -> "${minutes / 60}h"
         else -> "${minutes / 60}h ${minutes % 60}m"
     }
+
+    /** Same as [formatDuration], but renders 0 as "0m". */
+    fun formatDurationOrZero(minutes: Int): String =
+        if (minutes <= 0) "0m" else formatDuration(minutes)
+
+    /** Elapsed whole minutes since an ISO8601 UTC timestamp (clamped >= 0). */
+    fun elapsedMinutesSince(isoUtc: String, nowInstant: Instant = Instant.now()): Int = runCatching {
+        val sec = java.time.Duration.between(Instant.parse(isoUtc), nowInstant).seconds
+        if (sec < 0) 0 else (sec / 60).toInt()
+    }.getOrDefault(0)
 
     /** Formats an ISO8601 UTC timestamp into local HH:mm. */
     fun formatLocalTime(isoUtc: String, tzName: String): String = runCatching {

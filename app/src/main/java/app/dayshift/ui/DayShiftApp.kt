@@ -61,6 +61,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.dayshift.BuildConfig
+import app.dayshift.data.ActivityCategory
 import app.dayshift.data.CounterEntry
 import app.dayshift.data.CounterItem
 import app.dayshift.data.DayLogEntry
@@ -89,6 +90,7 @@ fun DayShiftRoot(
     onQuickActionConsumed: () -> Unit = {},
 ) {
     var showSettings by remember { mutableStateOf(!vm.isConfigured) }
+    var showGraphs by remember { mutableStateOf(false) }
     var addingTask by remember { mutableStateOf(false) }
     var newTaskPart by remember { mutableStateOf(DayPart.ANYTIME) }
     var editingTask by remember { mutableStateOf<TaskItem?>(null) }
@@ -99,10 +101,12 @@ fun DayShiftRoot(
     var addingLog by remember { mutableStateOf(false) }
     var addingLogDate by remember { mutableStateOf<String?>(null) }
     var editingLog by remember { mutableStateOf<DayLogEntry?>(null) }
+    var logTimeCategory by remember { mutableStateOf<ActivityCategory?>(null) }
 
     LaunchedEffect(initialQuickAction, vm.snapshot) {
         if (initialQuickAction != null && vm.isConfigured) {
             showSettings = false
+            showGraphs = false
             when (initialQuickAction) {
                 QuickAction.AddTask -> {
                     newTaskPart = DayPart.ANYTIME
@@ -134,10 +138,18 @@ fun DayShiftRoot(
                 canClose = vm.isConfigured,
                 onClose = { showSettings = false },
             )
+        } else if (showGraphs) {
+            TimeGraphsScreen(
+                vm = vm,
+                onClose = { showGraphs = false },
+                onLogTime = { logTimeCategory = ActivityCategory.LEISURE },
+            )
         } else {
             TodayScreen(
                 vm = vm,
                 onOpenSettings = { showSettings = true },
+                onOpenGraphs = { showGraphs = true },
+                onLogCustomTime = { logTimeCategory = it },
                 onAddTask = { part ->
                     newTaskPart = part
                     addingTask = true
@@ -201,8 +213,8 @@ fun DayShiftRoot(
             CounterEditorDialog(
                 existing = null,
                 onDismiss = { showCreateCounter = false },
-                onSave = { name, unit, target, direction, quickAdds, pinned ->
-                    vm.createCounter(name, unit, target, direction, quickAdds, pinned)
+                onSave = { name, unit, target, direction, quickAdds, pinned, timeCategory ->
+                    vm.createCounter(name, unit, target, direction, quickAdds, pinned, timeCategory)
                     showCreateCounter = false
                 },
                 onDelete = null,
@@ -213,8 +225,8 @@ fun DayShiftRoot(
             CounterEditorDialog(
                 existing = c,
                 onDismiss = { editingCounter = null },
-                onSave = { name, unit, target, direction, quickAdds, pinned ->
-                    vm.updateCounter(c.id, name, unit, target, direction, quickAdds, pinned)
+                onSave = { name, unit, target, direction, quickAdds, pinned, timeCategory ->
+                    vm.updateCounter(c.id, name, unit, target, direction, quickAdds, pinned, timeCategory)
                     editingCounter = null
                 },
                 onDelete = {
@@ -265,6 +277,17 @@ fun DayShiftRoot(
                 },
             )
         }
+
+        logTimeCategory?.let { initialCat ->
+            LogTimeDialog(
+                initialCategory = initialCat,
+                onDismiss = { logTimeCategory = null },
+                onSave = { cat, mins, note ->
+                    vm.addTimeEntry(cat, mins, note)
+                    logTimeCategory = null
+                },
+            )
+        }
     }
 }
 
@@ -272,6 +295,8 @@ fun DayShiftRoot(
 private fun TodayScreen(
     vm: MainViewModel,
     onOpenSettings: () -> Unit,
+    onOpenGraphs: () -> Unit,
+    onLogCustomTime: (ActivityCategory) -> Unit,
     onAddTask: (DayPart) -> Unit,
     onEditTask: (TaskItem) -> Unit,
     onLogDuration: (TaskItem) -> Unit,
@@ -315,6 +340,7 @@ private fun TodayScreen(
                     onPrev = { vm.shiftDate(-1) },
                     onNext = { vm.shiftDate(1) },
                     onToday = { vm.jumpToToday() },
+                    onGraphs = onOpenGraphs,
                     onRefresh = { vm.refresh() },
                     onSettings = onOpenSettings,
                 )
@@ -443,6 +469,20 @@ private fun TodayScreen(
                     }
                 }
 
+                item(key = "activity_time_card") {
+                    ActivityTimeCard(
+                        summary = snap.timeSummary,
+                        activeTimer = snap.activeTimer,
+                        timezone = snap.settings.timezone,
+                        onQuickAdd = { cat, mins -> vm.addTimeEntry(cat, mins) },
+                        onOpenCustomLog = onLogCustomTime,
+                        onStartTimer = { cat -> vm.startTimer(cat) },
+                        onStopTimer = { discard -> vm.stopTimer(discard) },
+                        onDeleteEntry = { id -> vm.deleteTimeEntry(id) },
+                        onOpenGraphs = onOpenGraphs,
+                    )
+                }
+
                 item(key = "quick_log_card") {
                     QuickLogCard(
                         logs = snap.logs,
@@ -521,6 +561,7 @@ private fun HeaderBar(
     onPrev: () -> Unit,
     onNext: () -> Unit,
     onToday: () -> Unit,
+    onGraphs: () -> Unit,
     onRefresh: () -> Unit,
     onSettings: () -> Unit,
 ) {
@@ -539,8 +580,10 @@ private fun HeaderBar(
             Text(
                 text = title,
                 color = DSColors.Text,
-                fontSize = 22.sp,
+                fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             val subtitle = when {
                 snapshot == null -> "Custom day cycle"
@@ -551,16 +594,18 @@ private fun HeaderBar(
             Text(
                 text = subtitle,
                 color = if (snapshot?.isLateNight == true) DSColors.Sleep else DSColors.Muted,
-                fontSize = 12.sp,
+                fontSize = 11.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        Spacer(Modifier.width(6.dp))
+        Spacer(Modifier.width(4.dp))
         SmallChipButton("›", onClick = onNext)
-        Spacer(Modifier.width(6.dp))
+        Spacer(Modifier.width(4.dp))
+        SmallChipButton("📊", onClick = onGraphs)
+        Spacer(Modifier.width(4.dp))
         SmallChipButton(if (isLoading) "…" else "↻", onClick = onRefresh)
-        Spacer(Modifier.width(6.dp))
+        Spacer(Modifier.width(4.dp))
         SmallChipButton("⚙", onClick = onSettings)
     }
 }
@@ -1238,6 +1283,7 @@ private fun TaskEditorDialog(
     var timeOfDay by remember { mutableStateOf(existing?.timeOfDay ?: defaultTimeOfDay) }
     var minGapDays by remember { mutableIntStateOf(existing?.minGapDays ?: 0) }
     var maxPerWeek by remember { mutableIntStateOf(existing?.maxPerWeek ?: 0) }
+    var timeCategory by remember { mutableStateOf(existing?.timeCategory ?: "") }
     // New subtasks have an empty id; the server assigns one
     val subtasks = remember { mutableStateListOf<Subtask>().apply { addAll(existing?.subtasks.orEmpty()) } }
 
@@ -1340,6 +1386,11 @@ private fun TaskEditorDialog(
                     TogglePill("Med", priority == 2, DSColors.Amber, { priority = 2 }, Modifier.weight(1f))
                     TogglePill("High", priority == 3, DSColors.Red, { priority = 3 }, Modifier.weight(1f))
                 }
+                Text("Activity time category (for ⏱ graphs)", color = DSColors.Muted, fontSize = 12.sp)
+                TimeCategoryPickerRow(
+                    selectedKey = timeCategory,
+                    onSelect = { timeCategory = it },
+                )
                 OutlinedTextField(
                     value = listName,
                     onValueChange = { listName = it },
@@ -1371,6 +1422,7 @@ private fun TaskEditorDialog(
                             timeOfDay = timeOfDay,
                             minGapDays = if (repeatRule == "none") 0 else minGapDays,
                             maxPerWeek = if (repeatRule == "none") 0 else maxPerWeek,
+                            timeCategory = timeCategory,
                         )
                     )
                 },
@@ -1486,7 +1538,7 @@ private fun TaskDurationDialog(
 private fun CounterEditorDialog(
     existing: CounterItem?,
     onDismiss: () -> Unit,
-    onSave: (name: String, unit: String, target: Int, direction: String, quickAdds: List<Int>, pinned: Boolean) -> Unit,
+    onSave: (name: String, unit: String, target: Int, direction: String, quickAdds: List<Int>, pinned: Boolean, timeCategory: String) -> Unit,
     onDelete: (() -> Unit)?,
 ) {
     var name by remember { mutableStateOf(existing?.name ?: "") }
@@ -1497,6 +1549,7 @@ private fun CounterEditorDialog(
         mutableStateOf((existing?.quickAdds ?: listOf(1, 5, 10)).joinToString(", "))
     }
     var pinned by remember { mutableStateOf(existing?.pinned ?: true) }
+    var timeCategory by remember { mutableStateOf(existing?.timeCategory ?: "") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1564,6 +1617,11 @@ private fun CounterEditorDialog(
                     }
                     Switch(checked = pinned, onCheckedChange = { pinned = it })
                 }
+                Text("Count minutes in Time Graphs (optional)", color = DSColors.Muted, fontSize = 12.sp)
+                TimeCategoryPickerRow(
+                    selectedKey = timeCategory,
+                    onSelect = { timeCategory = it },
+                )
             }
         },
         confirmButton = {
@@ -1574,7 +1632,7 @@ private fun CounterEditorDialog(
                         .mapNotNull { it.trim().toIntOrNull() }
                         .filter { it != 0 }
                         .ifEmpty { listOf(1, 5, 10) }
-                    onSave(name, unit, target, direction, quick, pinned)
+                    onSave(name, unit, target, direction, quick, pinned, timeCategory)
                 },
                 enabled = name.isNotBlank(),
             ) {
@@ -1590,6 +1648,54 @@ private fun CounterEditorDialog(
             }
         },
     )
+}
+
+/** Horizontal picker for linking a task or minute counter to an activity time category. */
+@Composable
+private fun TimeCategoryPickerRow(
+    selectedKey: String,
+    onSelect: (String) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        val noneSelected = selectedKey.isBlank()
+        Surface(
+            color = if (noneSelected) DSColors.Accent.copy(alpha = 0.2f) else DSColors.CardElevated,
+            shape = RoundedCornerShape(8.dp),
+            border = BorderStroke(1.dp, if (noneSelected) DSColors.Accent else DSColors.Border),
+            modifier = Modifier.clickable { onSelect("") },
+        ) {
+            Text(
+                "None",
+                color = if (noneSelected) DSColors.Accent else DSColors.Muted,
+                fontSize = 12.sp,
+                fontWeight = if (noneSelected) FontWeight.SemiBold else FontWeight.Normal,
+                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+            )
+        }
+        ActivityCategory.entries.forEach { cat ->
+            val active = selectedKey.equals(cat.key, ignoreCase = true)
+            val color = TimeColors.forCategory(cat)
+            Surface(
+                color = if (active) color.copy(alpha = 0.22f) else DSColors.CardElevated,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, if (active) color else DSColors.Border),
+                modifier = Modifier.clickable { onSelect(if (active) "" else cat.key) },
+            ) {
+                Text(
+                    cat.shortLabel,
+                    color = if (active) color else DSColors.Muted,
+                    fontSize = 12.sp,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                )
+            }
+        }
+    }
 }
 
 /** "Label   − n +" with 0 shown as "off". */

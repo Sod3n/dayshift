@@ -285,4 +285,52 @@ class ModelsTest {
             foldedCountersSummary(listOf(cal, water, fibre, energy)),
         )
     }
+
+    @Test
+    fun parsesTimeStatsAndRoundTripsActivityTimeInSnapshot() {
+        val rawStats = """
+            {
+              "current_logical_date": "2026-12-25",
+              "days_count": 2,
+              "active_timer": {"category": "leisure", "started_at": "2026-12-25T08:00:00Z", "note": "Manhwa"},
+              "totals": {
+                "by_category": {"work": 120, "development": 45, "physical": 30, "maintenance": 15, "personal": 60, "leisure": 90},
+                "productive_min": 210,
+                "personal_min": 60,
+                "leisure_min": 90,
+                "logged_min": 360
+              },
+              "days": [
+                {
+                  "logical_date": "2026-12-24",
+                  "by_category": {"work": 60, "development": 0, "physical": 30, "maintenance": 0, "personal": 0, "leisure": 45},
+                  "productive_min": 90,
+                  "personal_min": 0,
+                  "leisure_min": 45,
+                  "logged_min": 135
+                },
+                {
+                  "logical_date": "2026-12-25",
+                  "by_category": {"work": 60, "development": 45, "physical": 0, "maintenance": 15, "personal": 60, "leisure": 45},
+                  "productive_min": 120,
+                  "personal_min": 60,
+                  "leisure_min": 45,
+                  "logged_min": 225
+                }
+              ]
+            }
+        """.trimIndent()
+        val stats = DayShiftJson.parseTimeStats(rawStats)
+        assertEquals(2, stats.days.size)
+        assertEquals("leisure", stats.activeTimer?.category)
+        assertEquals(210, stats.totals.productiveMin)
+        assertEquals(60, stats.totals.personalMin)
+        assertEquals(90, stats.totals.leisureMin)
+        assertEquals(360, stats.totals.loggedMin)
+        assertEquals(120, stats.totals.minutesFor(app.dayshift.data.ActivityCategory.WORK))
+        assertFalse(app.dayshift.data.ActivityCategory.PERSONAL.isProductive)
+        assertTrue(app.dayshift.data.ActivityCategory.WORK.isProductive)
+        assertEquals("0m", DayShiftJson.formatDurationOrZero(0))
+        assertEquals("1h 30m", DayShiftJson.formatDurationOrZero(90))
+    }
 }

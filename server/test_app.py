@@ -9,7 +9,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -78,7 +78,7 @@ class DayShiftApiTests(unittest.TestCase):
         status, body = self._req("GET", "/health", auth=False)
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
-        self.assertEqual(body["api_version"], 7)
+        self.assertEqual(body["api_version"], 8)
 
         status, _ = self._req("GET", "/api/today", auth=False)
         self.assertEqual(status, 401)
@@ -493,6 +493,112 @@ class DayShiftApiTests(unittest.TestCase):
         self.assertEqual(status, 400)
         status, _ = self._req("POST", f"/api/tasks/{rid}/toggle", {"duration_min": 1441})
         self.assertEqual(status, 400)
+
+    def test_activity_time_tracking_timer_and_stats(self) -> None:
+        # Link a Work counter (min) and a Physical task + Development task
+        _, work_c = self._req(
+            "POST",
+            "/api/counters",
+            {"name": "Work", "unit": "min", "target": 180, "quick_adds": [30, 60], "time_category": "work"},
+        )
+        self.assertEqual(work_c["time_category"], "work")
+        _, _ = self._req("POST", f"/api/counters/{work_c['id']}/entries", {"amount": 90, "date": "2026-12-16"})
+
+        _, gym = self._req(
+            "POST",
+            "/api/tasks",
+            {"title": "Workout", "repeat_rule": "daily", "time_category": "physical"},
+        )
+        self.assertEqual(gym["time_category"], "physical")
+        _, _ = self._req("POST", f"/api/tasks/{gym['id']}/toggle", {"date": "2026-12-16", "duration_min": 35})
+
+        # Manual time entries: development (productive), maintenance (productive), personal (NOT productive), leisure
+        status, dev_e = self._req(
+            "POST", "/api/time", {"category": "development", "duration_min": 45, "note": "MEXT", "date": "2026-12-16"}
+        )
+        self.assertEqual(status, 201)
+        _, maint_e = self._req(
+            "POST", "/api/time", {"category": "maintenance", "duration_min": 20, "date": "2026-12-16"}
+        )
+        _, pers_e = self._req(
+            "POST", "/api/time", {"category": "personal", "duration_min": 60, "note": "Side hack", "date": "2026-12-16"}
+        )
+        _, leis_e = self._req(
+            "POST", "/api/time", {"category": "leisure", "duration_min": 120, "note": "Manhwa", "date": "2026-12-16"}
+        )
+        # Quick log with matching category tag also counts
+        _, _ = self._req(
+            "POST", "/api/logs", {"text": "Anime ep", "tag": "leisure", "duration_min": 25, "date": "2026-12-16"}
+        )
+
+        # Check today breakdown:
+        # Productive = work(90) + dev(45) + physical(35) + maintenance(20) = 190
+        # Personal = 60 (NOT in productive!)
+        # Leisure = 120 + 25 = 145
+        # Logged = 190 + 60 + 145 = 395
+        _, today = self._req("GET", "/api/today")
+        ts = today["time_summary"]
+        self.assertEqual(ts["by_category"]["work"], 90)
+        self.assertEqual(ts["by_category"]["development"], 45)
+        self.assertEqual(ts["by_category"]["physical"], 35)
+        self.assertEqual(ts["by_category"]["maintenance"], 20)
+        self.assertEqual(ts["by_category"]["personal"], 60)
+        self.assertEqual(ts["by_category"]["leisure"], 145)
+        self.assertEqual(ts["productive_min"], 190)
+        self.assertEqual(ts["personal_min"], 60)
+        self.assertEqual(ts["leisure_min"], 145)
+        self.assertEqual(ts["logged_min"], 395)
+        self.assertEqual(len(today["time_entries"]), 4)
+
+        # Edit and delete a time entry
+        _, edited = self._req("PATCH", f"/api/time/{dev_e['id']}", {"duration_min": 50, "note": "MEXT draft"})
+        self.assertEqual(edited["duration_min"], 50)
+        self.assertEqual(edited["note"], "MEXT draft")
+        status, _ = self._req("DELETE", f"/api/time/{maint_e['id']}")
+        self.assertEqual(status, 200)
+
+        # Live timer: start leisure, advance clock 40m, switch to work -> auto-logs 40m leisure
+        _, started = self._req("POST", "/api/time/timer/start", {"category": "leisure", "note": "Games"})
+        self.assertEqual(started["active_timer"]["category"], "leisure")
+        self.assertIsNone(started["stopped_entry"])
+
+        self.current_utc = self.current_utc + timedelta(minutes=40)
+        _, switched = self._req("POST", "/api/time/timer/start", {"category": "work", "note": "Review"})
+        self.assertEqual(switched["active_timer"]["category"], "work")
+        self.assertIsNotNone(switched["stopped_entry"])
+        self.assertEqual(switched["stopped_entry"]["category"], "leisure")
+        self.assertEqual(switched["stopped_entry"]["duration_min"], 40)
+
+        # Advance 15m and stop -> logs 15m work
+        self.current_utc = self.current_utc + timedelta(minutes=15)
+        _, stopped = self._req("POST", "/api/time/timer/stop", {})
+        self.assertIsNone(stopped["active_timer"])
+        self.assertEqual(stopped["entry"]["category"], "work")
+        self.assertEqual(stopped["entry"]["duration_min"], 15)
+
+        # Multi-day stats endpoint
+        _, _ = self._req("POST", "/api/time", {"category": "leisure", "duration_min": 50, "date": "2026-12-15"})
+        _, stats = self._req("GET", "/api/time/stats?days=2")
+        self.assertEqual(stats["days_count"], 2)
+        by_day = {d["logical_date"]: d for d in stats["days"]}
+        self.assertEqual(by_day["2026-12-15"]["leisure_min"], 50)
+        self.assertEqual(by_day["2026-12-15"]["productive_min"], 0)
+        # 2026-12-16: work(90+15) + dev(50) + physical(35) = 190 productive; personal 60; leisure 145+40=185
+        self.assertEqual(by_day["2026-12-16"]["productive_min"], 190)
+        self.assertEqual(by_day["2026-12-16"]["personal_min"], 60)
+        self.assertEqual(by_day["2026-12-16"]["leisure_min"], 185)
+        self.assertEqual(stats["totals"]["productive_min"], 190)
+        self.assertEqual(stats["totals"]["personal_min"], 60)
+        self.assertEqual(stats["totals"]["leisure_min"], 235)
+        self.assertEqual(stats["totals"]["logged_min"], 485)
+
+        # Validation
+        status, _ = self._req("POST", "/api/time", {"category": "bogus", "duration_min": 10})
+        self.assertEqual(status, 400)
+        status, _ = self._req("POST", "/api/time", {"category": "work", "duration_min": 0})
+        self.assertEqual(status, 400)
+        # Keep unused ids referenced cleanly
+        self.assertTrue(pers_e["id"] and leis_e["id"])
 
 
 if __name__ == "__main__":
